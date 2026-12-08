@@ -1,17 +1,13 @@
 import { defineControlUiPlugin, type ControlUiHost, type ControlUiSession } from 'openclaw/plugin-sdk/control-ui';
-import { PAGE, resolveName, titleFor } from './routing.js';
+import { createFeatureClient, type FeatureClientContract } from 'openclaw/plugin-sdk/feature-contract';
+import type { contract } from './contract.js';
+import { CHUNK_CHARS, MAX_CHUNKS, MAX_TEXT, PAGE, resolveName, titleFor } from './routing.js';
+import { canRecord, describeMicError, startRecording, toBase64, toUploadable, type Capture } from './recorder.js';
 import './control-ui.css';
 
-interface Recognition {
-  lang: string;
-  continuous: boolean;
-  onresult: ((event: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
-  onend: (() => void) | null;
-  onerror: ((event: { error: string }) => void) | null;
-  start(): void;
-  stop(): void;
-  abort(): void;
-}
+const client = { pluginId: PAGE, operations: { transcribe: { kind: 'action' } } } satisfies FeatureClientContract<typeof contract>;
+const HOLD_MS = 600;
+const STORE = 'agent-voice-room:sessions';
 const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string) => {
   const el = document.createElement(tag);
   if (text) el.textContent = text;
@@ -50,31 +46,31 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   roster.className = 'avr-roster';
   const note = node('output');
   note.setAttribute('aria-live', 'polite');
-  const browser = window as Window & { SpeechRecognition?: new () => Recognition; webkitSpeechRecognition?: new () => Recognition };
-  const Speech = browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
-  const consent = Object.assign(node('input'), { type: 'checkbox', disabled: !Speech });
-  const micLabel = node('label');
-  micLabel.className = 'avr-toggle';
-  micLabel.append(consent, node('span', 'Microphone'));
-  const privacy = node('p', Speech ? 'Your browser may process audio with its speech service.' : 'Voice is unavailable in this browser. You can still type.');
+  const supported = canRecord();
+  const privacy = node('p', supported ? 'Recordings are transcribed by your Gateway’s audio provider. Nothing is sent to an agent until you press Send.' : 'This browser can’t record here. Open the HTTPS dashboard in Safari or Chrome, or type instead.');
   privacy.className = 'avr-muted';
+  const feature = createFeatureClient<typeof contract>(client, host);
   const form = node('form');
   const recipientLabel = node('label', 'Send to ');
   const recipient = node('select');
   recipientLabel.append(recipient);
-  const draft = Object.assign(node('textarea'), { rows: 2, maxLength: 8000, placeholder: 'Type a message or review your transcript' });
+  const draft = Object.assign(node('textarea'), { rows: 3, maxLength: MAX_TEXT, placeholder: 'Type a message or review your transcript' });
   draft.setAttribute('aria-label', 'Message draft');
   const send = Object.assign(button('Send message', 'send'), { type: 'submit', className: 'avr-primary' });
   const open = button('Open chat', 'chat');
   const nameMic = button('Hold to say a name', 'mic');
+  nameMic.className = 'avr-mic';
+  const cancel = button('Cancel');
+  const again = button('Retry transcription', 'refresh');
+  cancel.hidden = again.hidden = true;
   const refresh = button('Refresh', 'refresh');
   refresh.setAttribute('aria-label', 'Refresh agents');
   const micRow = node('div');
   micRow.className = 'avr-actions';
-  micRow.append(micLabel, nameMic);
+  micRow.append(nameMic, cancel, again);
   const header = node('header');
   header.className = 'avr-heading';
-  header.append(node('h1', 'Agent Voice Room'), node('p', 'Hold to talk, or say “Hey [agent name]” to choose who gets the draft.'));
+  header.append(node('h1', 'Agent Voice Room'), node('p', 'Hold and release, or tap to start and tap to stop. Say “Hey [agent name]” to pick who gets it.'));
   const rosterHeader = node('div');
   rosterHeader.className = 'avr-roster-heading';
   const rosterTitle = node('h2', 'Agents');
@@ -82,14 +78,19 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   const actions = node('div');
   actions.className = 'avr-actions';
   actions.append(send, open);
-  form.append(micRow, privacy, recipientLabel, draft, actions, note);
+  form.append(micRow, note, recipientLabel, draft, actions, privacy);
   root.append(header, form, rosterHeader, roster);
   frame.append(root);
   container.append(frame);
 
   const keys = new Map<string, string>();
+  try { for (const [id, key] of Object.entries(JSON.parse(window.localStorage.getItem(STORE) ?? '{}'))) if (typeof key === 'string') keys.set(id, key); }
+  catch { /* storage unavailable: sessions last for this view only */ }
+  const remember = () => { try { window.localStorage.setItem(STORE, JSON.stringify(Object.fromEntries(keys))); } catch { /* optional */ } };
   let sessions: readonly ControlUiSession[] = [];
-  let active: { mic: Recognition; button: HTMLButtonElement; timer: number; stopping: boolean } | undefined;
+  type Take = { button: HTMLButtonElement; agentId?: string; phase: 'starting' | 'recording' | 'transcribing'; holding: boolean; startedAt: number; capture?: Capture; tick?: number };
+  let active: Take | undefined;
+  let failedAudio: { audio: Blob; agentId?: string } | undefined;
   let busy = false;
   let refreshing = false;
   let statusUnavailable = false;
@@ -103,8 +104,11 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   function update() {
     if (!alive()) return;
     const selected = Boolean(host.agents.rows.some(row => row.id === recipient.value));
-    const talkDisabled = !Speech || !consent.checked || busy;
-    nameMic.disabled = talkDisabled || !cards.size || (!!active && active.button !== nameMic);
+    const blocked = (control: HTMLButtonElement) => !supported || busy || (!!active && (active.button !== control || active.phase !== 'recording'));
+    nameMic.disabled = !cards.size || blocked(nameMic);
+    cancel.hidden = !active;
+    again.hidden = !failedAudio || !!active;
+    paint(nameMic, 'Hold to say a name');
     refresh.disabled = refreshing || busy || !!active;
     refresh.setAttribute('aria-busy', String(refreshing));
     send.disabled = busy || !!active || !selected || !draft.value.trim();
@@ -113,7 +117,8 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     draft.readOnly = busy || !!active;
     for (const [id, card] of cards) {
       const row = sessions.find(session => session.key === keys.get(id));
-      card.mic.disabled = talkDisabled || (!!active && active.button !== card.mic);
+      card.mic.disabled = blocked(card.mic);
+      paint(card.mic, 'Hold to talk');
       card.select.disabled = card.chat.disabled = card.full.disabled = busy || !!active;
       card.select.setAttribute('aria-pressed', String(id === recipient.value));
       card.card.dataset.selected = String(id === recipient.value);
@@ -123,74 +128,129 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
       card.activity.dataset.state = working ? 'active' : row?.status === 'failed' && !statusUnavailable ? 'error' : 'idle';
     }
   }
-  function endCapture(message?: string) {
-    if (!active) return;
-    const { mic, button: trigger, timer } = active;
+  const clock = (ms: number) => `0:${String(Math.floor(ms / 1000)).padStart(2, '0')}`;
+  function paint(control: HTMLButtonElement, idle: string) {
+    const take = active?.button === control ? active : undefined;
+    const label = !take ? idle : take.phase === 'starting' ? 'Starting…' : take.phase === 'transcribing' ? 'Transcribing…' : `Stop ${clock(Date.now() - take.startedAt)}`;
+    control.querySelector('span')!.textContent = label;
+    control.setAttribute('aria-pressed', String(take?.phase === 'recording'));
+    control.dataset.phase = take?.phase ?? 'idle';
+  }
+  function endTake(message?: string) {
+    const take = active;
+    if (!take) return;
     active = undefined;
-    window.clearTimeout(timer);
-    trigger.setAttribute('aria-pressed', 'false');
-    mic.onend = mic.onresult = mic.onerror = null;
-    try { mic.abort(); } catch { /* already stopped */ }
-    if (message) say(message);
+    window.clearInterval(take.tick);
+    take.capture?.cancel();
+    if (message !== undefined) say(message);
     update();
   }
-  function startCapture(trigger: HTMLButtonElement, agentId?: string) {
-    if (!alive() || !Speech || !consent.checked || active || busy) return;
-    if (draft.value.trim()) { say('Send or clear the current draft before recording.'); return; }
-    const mic = new Speech();
-    mic.lang = host.locale || navigator.language;
-    mic.continuous = false;
+  async function transcribe(recorded: Blob) {
+    const audio = await toUploadable(recorded);
+    const data = await toBase64(audio);
+    const total = Math.ceil(data.length / CHUNK_CHARS);
+    if (total > MAX_CHUNKS) throw new Error('That recording is too large. Try a shorter message.');
+    const uploadId = crypto.randomUUID();
     let text = '';
-    active = { mic, button: trigger, timer: window.setTimeout(() => endCapture('Recording timed out. Try a shorter message.'), 30_000), stopping: false };
-    trigger.setAttribute('aria-pressed', 'true');
-    mic.onresult = (event) => {
-      text = Array.from(event.results).filter(result => result.isFinal).map(result => result[0].transcript.trim()).join(' ');
-    };
-    mic.onerror = ({ error }) => endCapture(`Microphone: ${error}. You can also type.`);
-    mic.onend = () => {
-      if (!alive() || active?.mic !== mic) return;
-      endCapture();
-      if (!text.trim()) { say('No speech recognized. Try again or type.'); return; }
-      const route = agentId ? { agentId, text } : resolveName(text, host.agents.rows);
-      recipient.value = route.agentId ?? '';
-      draft.value = route.text.slice(0, draft.maxLength);
-      say(route.agentId ? (draft.value ? 'Review your transcript and send when ready.' : 'Agent matched. Add a message or open the chat.') : 'No unique agent name matched. Choose the recipient manually.');
-      update();
-      form.scrollIntoView?.({ block: 'nearest' });
-    };
-    try { mic.start(); say('Listening… Release to review.'); update(); } catch { endCapture('Could not start the microphone. You can still type.'); }
+    for (let index = 0; index < total; index++) {
+      ({ text } = await feature.invoke('transcribe', { uploadId, index, total, mime: audio.type, data: data.slice(index * CHUNK_CHARS, (index + 1) * CHUNK_CHARS) }));
+    }
+    return text.trim();
   }
-  function stopCapture(trigger: HTMLButtonElement) {
-    if (active?.button !== trigger || active.stopping) return;
-    active.stopping = true;
+  function review(text: string, agentId?: string) {
+    const route = agentId ? { agentId, text } : resolveName(text, host.agents.rows);
+    const existing = draft.value.trim();
+    if (route.agentId) recipient.value = route.agentId;
+    draft.value = [existing, route.text].filter(Boolean).join(' ').slice(0, draft.maxLength);
+    const agent = host.agents.rows.find(row => row.id === recipient.value);
+    say(!agent ? 'No agent name matched. Choose who to send to.' : draft.value ? `Review, then send to ${titleFor(agent)}.` : `${titleFor(agent)} selected. Add a message.`);
+    update();
+    form.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  }
+  async function finish(take: Take, audio: Blob) {
+    if (!alive() || active !== take) return;
+    window.clearInterval(take.tick);
+    if (!audio.size) { endTake('Nothing was recorded. Try again.'); return; }
+    take.phase = 'transcribing';
     say('Transcribing…');
-    try { active.mic.stop(); } catch { endCapture('Could not finish recording.'); }
+    update();
+    try {
+      const text = await transcribe(audio);
+      if (!alive() || active !== take) return;
+      active = undefined;
+      failedAudio = undefined;
+      if (text) review(text, take.agentId);
+      else { say('No speech heard. Try again a little closer to the mic.'); update(); }
+    } catch (error) {
+      if (!alive() || active !== take) return;
+      active = undefined;
+      failedAudio = { audio, agentId: take.agentId };
+      say(`Transcription failed: ${host.redact(error instanceof Error ? error.message : String(error))}`);
+      update();
+    }
   }
-  function bindMic(trigger: HTMLButtonElement, id?: string) {
-    trigger.setAttribute('aria-pressed', 'false');
-    trigger.onpointerdown = (event) => {
-      if (!event.isPrimary || event.button !== 0) return;
-      if (!trigger.disabled) trigger.setPointerCapture?.(event.pointerId);
-      startCapture(trigger, id);
+  async function startTake(control: HTMLButtonElement, agentId?: string, holding = false) {
+    if (!alive() || !supported || active || busy) return;
+    const take: Take = { button: control, agentId, phase: 'starting', holding, startedAt: 0 };
+    active = take;
+    failedAudio = undefined;
+    say('Starting microphone… allow access if asked.');
+    update();
+    try {
+      const capture = await startRecording(
+        audio => void finish(take, audio),
+        message => { if (active === take) endTake(message); },
+      );
+      if (!alive() || active !== take) { capture.cancel(); return; }
+      take.capture = capture;
+      take.phase = 'recording';
+      take.startedAt = Date.now();
+      take.tick = window.setInterval(() => paint(control, ''), 500);
+      say(take.holding ? 'Listening… release to review.' : 'Listening… tap Stop when done.');
+      update();
+    } catch (error) {
+      if (active === take) endTake(describeMicError(error));
+    }
+  }
+  function release(control: HTMLButtonElement) {
+    const take = active;
+    if (take?.button !== control || !take.holding) return;
+    take.holding = false;
+    if (take.phase !== 'recording') return;
+    if (Date.now() - take.startedAt >= HOLD_MS) take.capture?.stop();
+    else say('Listening… tap Stop when done.');
+  }
+  function press(control: HTMLButtonElement, agentId: string | undefined, holding: boolean) {
+    if (!active) void startTake(control, agentId, holding);
+    else if (active.button === control && active.phase === 'recording') active.capture?.stop();
+  }
+  function bindMic(control: HTMLButtonElement, id?: string) {
+    control.setAttribute('aria-pressed', 'false');
+    control.onpointerdown = (event) => {
+      if (event.isPrimary === false || event.button > 0 || control.disabled) return;
+      try { control.setPointerCapture?.(event.pointerId); } catch { /* pointer already released */ }
+      press(control, id, true);
     };
-    trigger.onpointerup = (event) => { if (event.isPrimary) stopCapture(trigger); };
-    trigger.onpointercancel = () => { if (active?.button === trigger) endCapture('Recording canceled.'); };
-    trigger.onlostpointercapture = () => { if (active?.button === trigger && !active.stopping) endCapture('Recording canceled.'); };
-    trigger.onkeydown = (event) => {
-      if (event.key !== ' ' && event.key !== 'Enter') return;
-      event.preventDefault();
-      if (!event.repeat) startCapture(trigger, id);
+    control.onpointerup = () => release(control);
+    // A permission prompt or system gesture can take the pointer away. Keep recording; the user taps Stop.
+    control.onpointercancel = control.onlostpointercapture = () => {
+      if (active?.button !== control || !active.holding) return;
+      active.holding = false;
+      if (active.phase === 'recording') say('Listening… tap Stop when done.');
     };
-    trigger.onkeyup = (event) => {
-      if (event.key !== ' ' && event.key !== 'Enter') return;
-      event.preventDefault();
-      stopCapture(trigger);
-    };
-    trigger.oncontextmenu = (event) => { if (consent.checked) event.preventDefault(); };
-    trigger.onblur = () => { if (active?.button === trigger && !active.stopping) endCapture('Recording canceled.'); };
+    // Keyboard and assistive-technology activation arrive as a click without a pointer.
+    control.onclick = (event) => { if (event.detail === 0) press(control, id, false); };
+    control.oncontextmenu = (event) => event.preventDefault();
   }
   bindMic(nameMic);
-  consent.onchange = () => { if (!consent.checked) endCapture('Microphone disabled.'); update(); };
+  cancel.onclick = () => endTake('Recording discarded.');
+  again.onclick = () => {
+    const saved = failedAudio;
+    if (!saved || active || busy) return;
+    const take: Take = { button: again, agentId: saved.agentId, phase: 'transcribing', holding: false, startedAt: 0 };
+    active = take;
+    void finish(take, saved.audio);
+  };
   recipient.onchange = draft.oninput = update;
 
   function render() {
@@ -199,7 +259,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     const signature = JSON.stringify(agents.map(agent => [agent.id, titleFor(agent)]));
     if (signature !== agentSignature) {
       agentSignature = signature;
-      endCapture();
+      endTake('Agent list changed. Record again.');
       const old = recipient.value;
       roster.replaceChildren();
       recipient.replaceChildren(Object.assign(node('option', 'Choose an agent'), { value: '' }));
@@ -214,6 +274,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
         select.onclick = () => { recipient.value = agent.id; update(); draft.focus(); };
         const mic = button('Hold to talk', 'mic');
         mic.setAttribute('aria-label', `Hold to talk to ${title}`);
+        mic.className = 'avr-mic';
         bindMic(mic, agent.id);
         const activity = node('output');
         const progress = node('progress');
@@ -264,6 +325,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
         if (!alive()) return;
         if (!key) throw new Error('The Gateway did not create the session.');
         keys.set(agent.id, key);
+        remember();
       }
       if (submit) {
         if (retry?.sessionKey !== key || retry.message !== message) retry = { sessionKey: key, message, idempotencyKey: crypto.randomUUID() };
@@ -276,7 +338,10 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
       if (action !== 'full' && host.dock) host.dock.openSession({ sessionKey: key, agentId: agent.id, label: titleFor(agent), context: { page: PAGE } });
       else host.sessions.open({ sessionKey: key });
       if (!submit) say(`Opened ${titleFor(agent)}.`);
-    } catch (error) { say(`Room action could not be confirmed: ${host.redact(error instanceof Error ? error.message : String(error))}`); }
+    } catch (error) {
+      if (/archived|not found|unknown session/i.test(String(error))) { keys.delete(agent.id); remember(); }
+      say(`Room action could not be confirmed: ${host.redact(error instanceof Error ? error.message : String(error))}`);
+    }
     finally { busy = false; update(); }
   }
   form.onsubmit = (event) => { event.preventDefault(); void interact('send'); };
@@ -295,14 +360,15 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     catch { say('Could not refresh the room. Check your connection and try again.'); }
     finally { refreshing = false; update(); }
   };
-  const onHide = () => { if (document.hidden) endCapture('Recording canceled.'); };
+  // Leaving the page ends capture but keeps what was said.
+  const onHide = () => { if (document.hidden) active?.capture?.stop(); };
   document.addEventListener('visibilitychange', onHide);
   render();
   void host.agents.refresh().then(render, () => say('Could not load agents. Try Refresh.'));
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    endCapture();
+    endTake();
     signal.removeEventListener('abort', dispose);
     document.removeEventListener('visibilitychange', onHide);
     unsubscribe();

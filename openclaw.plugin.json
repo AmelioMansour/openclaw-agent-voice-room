@@ -2,7 +2,7 @@
   "id": "agent-voice-room",
   "name": "Agent Voice Room",
   "description": "Push-to-talk and name routing in the OpenClaw Control UI.",
-  "version": "0.1.1",
+  "version": "0.2.1",
   "activation": {
     "onStartup": true
   },
@@ -12,9 +12,9 @@
     "properties": {}
   },
   "controlUi": {
-    "entry": "dist/control-ui/ee50a0bea22f00a0ef015caabc35abdef95585e9270a79a7d51454094744e774/index.js",
+    "entry": "dist/control-ui/c80183e208745a4a9791b89ddd5cf8b2891694a42d6076ba0a3a432466b63630/index.js",
     "styles": [
-      "dist/control-ui/ee50a0bea22f00a0ef015caabc35abdef95585e9270a79a7d51454094744e774/index.css"
+      "dist/control-ui/c80183e208745a4a9791b89ddd5cf8b2891694a42d6076ba0a3a432466b63630/index.css"
     ]
   },
   "contracts": {

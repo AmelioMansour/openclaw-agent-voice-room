@@ -25,15 +25,17 @@
 .agent-voice-room .avr-primary { background: #a72037; color: #fff; border-color: transparent; }
 .agent-voice-room .avr-primary:not(:disabled):hover { background: #8f1a30; }
 .agent-voice-room button svg { display: block; inline-size: .96rem; block-size: .96rem; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
-.agent-voice-room button[aria-pressed] { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.agent-voice-room .avr-mic { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .agent-voice-room button[aria-pressed='true'] { box-shadow: inset 0 0 0 2px var(--accent, #6c84dd); }
+.agent-voice-room .avr-mic { font-variant-numeric: tabular-nums; }
+.agent-voice-room button.avr-mic[data-phase='recording']:not(:disabled) { background: #a72037; border-color: transparent; color: #fff; box-shadow: none; }
 .agent-voice-room .avr-toggle { display: inline-flex; align-items: center; gap: .36rem; font-size: .85rem; }
 .agent-voice-room label:not(.avr-toggle) { min-inline-size: 0; font-size: .81rem; display: grid; gap: .18rem; }
 .agent-voice-room select, .agent-voice-room textarea { inline-size: 100%; font-size: max(16px, 1em); padding: .32rem .48rem; }
 .agent-voice-room select { min-block-size: 44px; }
 .agent-voice-room textarea { min-block-size: 3.3rem; resize: vertical; }
 .agent-voice-room form output { font-size: .81rem; }
-.agent-voice-room form output:empty { display: none; }
+.agent-voice-room form output { display: block; min-block-size: 1.25em; }
 .agent-voice-room details { min-inline-size: 0; border-block-start: 1px solid var(--avr-line); }
 .agent-voice-room summary { align-content: center; font-size: .82rem; color: var(--avr-muted); }
 .agent-voice-room details small { display: block; padding: 0 .48rem .3rem; }

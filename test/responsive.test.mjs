@@ -10,9 +10,10 @@ const fixture = `<!doctype html><meta name="viewport" content="width=device-widt
 <script type="module">
 import plugin from '/room.js';
 window.log=[];
-window.SpeechRecognition=class{start(){log.push('mic');}stop(){this.onresult({results:[{isFinal:true,0:{transcript:window.transcript}}]});this.onend();}abort(){log.push('abort');}};
+Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>{log.push('mic');return {getTracks:()=>[{stop(){}}]};}}});
+window.MediaRecorder=class{static isTypeSupported(){return true;}constructor(){this.state='inactive';this.mimeType='audio/mp4';}start(){this.state='recording';}stop(){this.state='inactive';this.ondataavailable({data:new Blob(['x'.repeat(64)],{type:'audio/mp4'})});this.onstop();}};
 const agents=[{id:'ops',name:'Operations'},{id:'r'.repeat(120),name:'LongAgentName'.repeat(18)},{id:'other',name:'Research Support'}];
-const host={locale:'en-US',redact:String,agents:{rows:agents,refresh:async()=>{log.push('refresh agents');}},sessions:{create:async ({agentId})=>{log.push('create '+agentId);return 'agent:'+agentId+':test';},open:({sessionKey})=>log.push('full '+sessionKey), observe:(_,fn)=>{window.setRoomStatus=(status,error)=>fn({result:{sessions:[{key:'agent:ops:test',status}]},error});return{refresh:async()=>{log.push('refresh sessions');},dispose(){}};}},dock:{openSession:({sessionKey})=>log.push('dock '+sessionKey)},request:async(method,args)=>{log.push([method,args.message]);},subscribe:()=>()=>{},ui:{registerPage:(page)=>{page.mount(document.querySelector('#mount'),{host,signal:new AbortController().signal});return ()=>{};},registerNavigation:()=>()=>{}}};
+const host={pluginId:'agent-voice-room',signal:new AbortController().signal,connection:{connected:true},onEvent:()=>()=>{},locale:'en-US',redact:String,agents:{rows:agents,refresh:async()=>{log.push('refresh agents');}},sessions:{create:async ({agentId})=>{log.push('create '+agentId);return 'agent:'+agentId+':test';},open:({sessionKey})=>log.push('full '+sessionKey), observe:(_,fn)=>{window.setRoomStatus=(status,error)=>fn({result:{sessions:[{key:'agent:ops:test',status}]},error});return{refresh:async()=>{log.push('refresh sessions');},dispose(){}};}},dock:{openSession:({sessionKey})=>log.push('dock '+sessionKey)},request:async(method,args)=>{if(method==='plugins.sessionAction')return{ok:true,result:{done:true,text:window.transcript}};log.push([method,args.message]);},subscribe:()=>()=>{},ui:{registerPage:(page)=>{page.mount(document.querySelector('#mount'),{host,signal:new AbortController().signal});return ()=>{};},registerNavigation:()=>()=>{}}};
 plugin.activate(host);
 </script>`;
 for (const [engine, type] of Object.entries({ chromium, webkit })) {
@@ -38,18 +39,18 @@ for (const [engine, type] of Object.entries({ chromium, webkit })) {
     }
     await page.setViewportSize({width:390,height:800});
     await page.locator('#mount').evaluate(el=>{el.parentElement.style.width='';});
-    const nameMic=page.getByRole('button',{name:'Hold to say a name'});
-    assert.equal(await nameMic.isDisabled(),true);
-    await page.getByRole('checkbox',{name:'Microphone'}).tap();
+    const nameMic=page.locator('form .avr-mic');
+    assert.equal(await nameMic.isDisabled(),false);
     const hold=async (locator,text)=>{
       await page.evaluate(text=>window.transcript=text,text);
       await locator.scrollIntoViewIfNeeded();
       const box=await locator.boundingBox();
       await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
       await page.mouse.down();
-      assert.equal(await locator.getAttribute('aria-pressed'),'true');
+      await page.waitForFunction(()=>document.querySelector('.avr-mic[aria-pressed=true]'));
+      await page.waitForTimeout(800);
       await page.mouse.up();
-      assert.equal(await locator.getAttribute('aria-pressed'),'false');
+      await page.waitForFunction(()=>!document.querySelector('.avr-mic:not([data-phase=idle])'));
     };
     const draft=page.getByRole('textbox',{name:'Message draft'});
     await hold(nameMic,'Hey Operations, report status');
@@ -66,7 +67,7 @@ for (const [engine, type] of Object.entries({ chromium, webkit })) {
       assert.equal(await ops.locator('output').textContent(),expected);
       assert.equal(await bar.isVisible(),visible);
     }
-    await hold(ops.getByRole('button',{name:'Hold to talk to Operations'}),'One more');
+    await hold(ops.locator('.avr-mic'),'One more');
     assert.equal(await draft.inputValue(),'One more');
     await draft.fill('');
     await ops.getByRole('button',{name:'Message Operations'}).tap();
@@ -84,8 +85,6 @@ for (const [engine, type] of Object.entries({ chromium, webkit })) {
     await page.waitForFunction(()=>log.filter(x=>x==='dock agent:ops:test').length===3);
     await page.getByRole('button',{name:'Refresh agents'}).tap();
     await page.waitForFunction(()=>log.includes('refresh sessions'));
-    await page.getByRole('checkbox',{name:'Microphone'}).tap();
-    assert.equal(await nameMic.isDisabled(),true);
     assert.equal(await page.evaluate(()=>log.filter(x=>x==='create ops').length),1);
     assert.deepEqual(errors,[]);
   });

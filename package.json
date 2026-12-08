@@ -1,6 +1,6 @@
 {
   "name": "openclaw-plugin-agent-voice-room",
-  "version": "0.1.1",
+  "version": "0.2.1",
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json && openclaw plugins build",
@@ -41,5 +41,8 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/AmelioMansour/openclaw-agent-voice-room.git"
+  },
+  "dependencies": {
+    "typebox": "^1.4.8"
   }
 }

@@ -1,5 +1,9 @@
 export type Agent = { id: string; name?: string; identity?: { name?: string } };
 export const PAGE = 'agent-voice-room';
+/** Upload bounds: plugin session actions cap each JSON string at 64 KiB. */
+export const CHUNK_CHARS = 60_000;
+export const MAX_CHUNKS = 100;
+export const MAX_TEXT = 8000;
 export const titleFor = (agent: Agent) => agent.identity?.name?.trim() || agent.name?.trim() || agent.id;
 const words = (text: string) => [...text.matchAll(/[\p{L}\p{M}\p{N}]+/gu)];
 const fold = (text: string) => text.normalize('NFKC').toLowerCase();
