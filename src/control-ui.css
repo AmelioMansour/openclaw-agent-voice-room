@@ -19,13 +19,14 @@
 .agent-voice-room button, .agent-voice-room select, .agent-voice-room textarea { border: 1px solid var(--avr-line); background: var(--background, transparent); color: inherit; border-radius: .5rem; font: inherit; max-inline-size: 100%; min-inline-size: 0; }
 .agent-voice-room button, .agent-voice-room summary, .agent-voice-room .avr-toggle { min-block-size: 44px; padding: .25rem .48rem; cursor: pointer; }
 .agent-voice-room button { display: inline-flex; align-items: center; justify-content: center; gap: .3rem; font-size: .82rem; line-height: 1.15; text-align: start; white-space: normal; }
-.agent-voice-room button:not(:disabled):hover, .agent-voice-room summary:hover { background: var(--muted, #8882); }
+/* --muted is a text color in the host theme; tint from the current color, and only where hover exists. */
+@media (hover: hover) { .agent-voice-room button:not(:disabled):hover, .agent-voice-room summary:hover { background: color-mix(in srgb, currentColor 8%, transparent); } }
 .agent-voice-room button:disabled { opacity: .5; cursor: not-allowed; }
 .agent-voice-room button:focus-visible, .agent-voice-room summary:focus-visible, .agent-voice-room select:focus-visible, .agent-voice-room textarea:focus-visible { outline: 2px solid var(--accent, #6c84dd); outline-offset: 2px; }
 .agent-voice-room .avr-primary { background: #a72037; color: #fff; border-color: transparent; }
-.agent-voice-room .avr-primary:not(:disabled):hover { background: #8f1a30; }
+@media (hover: hover) { .agent-voice-room .avr-primary:not(:disabled):hover { background: #8f1a30; } }
 .agent-voice-room button svg { display: block; inline-size: .96rem; block-size: .96rem; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
-.agent-voice-room .avr-mic { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.agent-voice-room .avr-mic { touch-action: pan-y; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .agent-voice-room button[aria-pressed='true'] { box-shadow: inset 0 0 0 2px var(--accent, #6c84dd); }
 .agent-voice-room .avr-mic { font-variant-numeric: tabular-nums; }
 .agent-voice-room button.avr-mic[data-phase='recording']:not(:disabled) { background: #a72037; border-color: transparent; color: #fff; box-shadow: none; }

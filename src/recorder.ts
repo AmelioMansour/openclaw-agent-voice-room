@@ -2,7 +2,6 @@
 export type Capture = { stop: () => void; cancel: () => void };
 
 export const MAX_SECONDS = 60;
-// MP4 first: the Gateway's transcription returned nothing for MediaRecorder WebM in testing.
 const TYPES = ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
 
 export const canRecord = () => typeof navigator.mediaDevices?.getUserMedia === 'function' && typeof window.MediaRecorder === 'function';
@@ -15,7 +14,7 @@ export function describeMicError(error: unknown) {
   return 'Could not start the microphone.';
 }
 
-export async function startRecording(done: (audio: Blob) => void, failed: (message: string) => void): Promise<Capture> {
+export async function startRecording(done: (audio: Blob, limited: boolean) => void, failed: (message: string) => void): Promise<Capture> {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   const release = () => stream.getTracks().forEach(track => track.stop());
   try {
@@ -23,13 +22,14 @@ export async function startRecording(done: (audio: Blob) => void, failed: (messa
     const recorder = new window.MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond: 32_000 });
     const parts: Blob[] = [];
     let canceled = false;
+    let limited = false;
     let timer = 0;
     const stop = () => { if (recorder.state !== 'inactive') recorder.stop(); };
     recorder.ondataavailable = event => { if (event.data.size) parts.push(event.data); };
     recorder.onstop = () => {
       window.clearTimeout(timer);
       release();
-      if (!canceled) done(new Blob(parts, { type: recorder.mimeType || parts[0]?.type || mimeType || 'audio/webm' }));
+      if (!canceled) done(new Blob(parts, { type: recorder.mimeType || parts[0]?.type || mimeType || 'audio/webm' }), limited);
     };
     recorder.onerror = () => {
       canceled = true;
@@ -38,7 +38,7 @@ export async function startRecording(done: (audio: Blob) => void, failed: (messa
       failed('Recording failed. Try again.');
     };
     recorder.start();
-    timer = window.setTimeout(stop, MAX_SECONDS * 1000);
+    timer = window.setTimeout(() => { limited = true; stop(); }, MAX_SECONDS * 1000);
     return { stop, cancel: () => { canceled = true; window.clearTimeout(timer); stop(); release(); } };
   } catch (error) {
     release();
@@ -53,7 +53,7 @@ export async function toBase64(audio: Blob) {
   return btoa(binary);
 }
 
-/** 16 kHz mono PCM WAV, for browsers that cannot record MP4. */
+/** 16 kHz mono PCM WAV: one format for every browser. MediaRecorder WebM returned no transcript in testing. */
 export function encodeWav(samples: Float32Array, rate: number) {
   const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
   const text = (offset: number, value: string) => [...value].forEach((char, i) => view.setUint8(offset + i, char.charCodeAt(0)));
@@ -65,18 +65,24 @@ export function encodeWav(samples: Float32Array, rate: number) {
   return new Blob([view.buffer], { type: 'audio/wav' });
 }
 
+/** Returns null for a silent recording, so silence is never sent for transcription. */
 export async function toUploadable(audio: Blob) {
-  if (/^audio\/(mp4|wav)/.test(audio.type)) return audio;
-  const decoder = new AudioContext();
+  let samples: Float32Array;
+  let decoder: AudioContext | undefined;
   try {
+    decoder = new AudioContext();
     const decoded = await decoder.decodeAudioData(await audio.arrayBuffer());
     const resampler = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * 16_000)), 16_000);
     const source = resampler.createBufferSource();
     source.buffer = decoded;
     source.connect(resampler.destination);
     source.start();
-    return encodeWav((await resampler.startRendering()).getChannelData(0), 16_000);
+    samples = (await resampler.startRendering()).getChannelData(0);
+  } catch (error) {
+    if (/^audio\/(mp4|wav)/.test(audio.type)) return audio;
+    throw error;
   } finally {
-    await decoder.close();
+    await decoder?.close();
   }
+  return samples.some(sample => Math.abs(sample) > 0.005) ? encodeWav(samples, 16_000) : null;
 }

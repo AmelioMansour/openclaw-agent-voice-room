@@ -13,7 +13,7 @@ window.log=[];
 Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>{log.push('mic');return {getTracks:()=>[{stop(){}}]};}}});
 window.MediaRecorder=class{static isTypeSupported(){return true;}constructor(){this.state='inactive';this.mimeType='audio/mp4';}start(){this.state='recording';}stop(){this.state='inactive';this.ondataavailable({data:new Blob(['x'.repeat(64)],{type:'audio/mp4'})});this.onstop();}};
 const agents=[{id:'ops',name:'Operations'},{id:'r'.repeat(120),name:'LongAgentName'.repeat(18)},{id:'other',name:'Research Support'}];
-const host={pluginId:'agent-voice-room',signal:new AbortController().signal,connection:{connected:true},onEvent:()=>()=>{},locale:'en-US',redact:String,agents:{rows:agents,refresh:async()=>{log.push('refresh agents');}},sessions:{create:async ({agentId})=>{log.push('create '+agentId);return 'agent:'+agentId+':test';},open:({sessionKey})=>log.push('full '+sessionKey), observe:(_,fn)=>{window.setRoomStatus=(status,error)=>fn({result:{sessions:[{key:'agent:ops:test',status}]},error});return{refresh:async()=>{log.push('refresh sessions');},dispose(){}};}},dock:{openSession:({sessionKey})=>log.push('dock '+sessionKey)},request:async(method,args)=>{if(method==='plugins.sessionAction')return{ok:true,result:{done:true,text:window.transcript}};log.push([method,args.message]);},subscribe:()=>()=>{},ui:{registerPage:(page)=>{page.mount(document.querySelector('#mount'),{host,signal:new AbortController().signal});return ()=>{};},registerNavigation:()=>()=>{}}};
+const host={pluginId:'agent-voice-room',signal:new AbortController().signal,connection:{connected:true},onEvent:()=>()=>{},locale:'en-US',redact:String,agents:{rows:agents,refresh:async()=>{log.push('refresh agents');}},sessions:{create:async ({agentId})=>{log.push('create '+agentId);return 'agent:'+agentId+':test';},open:({sessionKey})=>log.push('full '+sessionKey), observe:(_,fn)=>{window.setRoomStatus=(status,error)=>fn({result:{sessions:[{key:'agent:ops:test',status}]},error});return{refresh:async()=>{log.push('refresh sessions');},dispose(){}};}},dock:{openSession:({sessionKey})=>log.push('dock '+sessionKey)},request:async(method,args)=>{if(method==='sessions.describe')return{session:{}};if(method==='plugins.sessionAction')return{ok:true,result:{done:true,text:window.transcript}};log.push([method,args.message]);},subscribe:()=>()=>{},ui:{registerPage:(page)=>{page.mount(document.querySelector('#mount'),{host,signal:new AbortController().signal});return ()=>{};},registerNavigation:()=>()=>{}}};
 plugin.activate(host);
 </script>`;
 for (const [engine, type] of Object.entries({ chromium, webkit })) {
@@ -58,6 +58,10 @@ for (const [engine, type] of Object.entries({ chromium, webkit })) {
     assert.equal(await page.getByRole('combobox').inputValue(),'ops');
     assert.equal(await page.evaluate(()=>log.some(Array.isArray)),false);
     await page.getByRole('button',{name:'Send message'}).tap();
+    // At phone width the dock would cover the room, so sending stays put until Open chat.
+    await page.waitForFunction(()=>/Tap Open chat/.test(document.querySelector('form output').textContent));
+    assert.equal(await page.evaluate(()=>log.some(x=>typeof x==='string'&&x.startsWith('dock'))),false);
+    await page.locator('form').getByRole('button',{name:'Open chat'}).tap();
     await page.waitForFunction(()=>log.includes('dock agent:ops:test'));
     assert.equal(await draft.inputValue(),'');
     const ops=page.locator('article').first();

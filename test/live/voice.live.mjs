@@ -15,7 +15,7 @@ const seen = [];
 let action;
 backend.register({
   id: 'agent-voice-room', config: {}, logger: console,
-  runtime: { mediaUnderstanding: { transcribeAudioFile: async ({ filePath, mime }) => {
+  runtime: { config: { current: () => ({}) }, mediaUnderstanding: { transcribeAudioFile: async ({ filePath, mime }) => {
     await copyFile(filePath, join(shots, 'captured.' + filePath.split('.').pop()));
     const { stdout } = await promisify(execFile)(process.execPath, [cli, 'infer', 'audio', 'transcribe', '--file', filePath, '--json']);
     const result = JSON.parse(stdout.slice(stdout.indexOf('\n{') + 1));

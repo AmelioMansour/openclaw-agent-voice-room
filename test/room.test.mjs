@@ -18,6 +18,16 @@ test('exact prefix, longest alias, collisions, and word boundaries', () => {
   assert.equal(resolveName('Alex, check it', [...agents, { id: 'another', name: 'Alex' }]).reason, 'ambiguous');
 });
 
+test('speech spacing, greetings, and punctuation still find the intended agent', () => {
+  const named = [{ id: 'discord-deskbuddy', name: 'DeskBuddy' }, { id: 'openclaw-knowledge', name: 'openclaw-knowledge' }, { id: 'fitness', name: 'MyFitnessPal' }, { id: 'store', name: 'Furniture Store' }, { id: 'site', name: 'Furniture Site' }];
+  assert.deepEqual(resolveName('Hey, Desk Buddy, status?', named), { agentId: 'discord-deskbuddy', text: 'status?' });
+  assert.deepEqual(resolveName('Hi Open Claw Knowledge. Explain routing', named), { agentId: 'openclaw-knowledge', text: 'Explain routing' });
+  assert.deepEqual(resolveName('my fitness pal log lunch', named), { agentId: 'fitness', text: 'log lunch' });
+  assert.deepEqual(resolveName('Okay Furniture Site - update', named), { agentId: 'site', text: 'update' });
+  assert.equal(resolveName('Furniture, update', named).reason, 'unknown');
+  assert.equal(resolveName('Desk Buddys are great', named).reason, 'unknown');
+});
+
 test('chunked uploads reassemble in order, reject mismatches, and expire', async () => {
   let time = 0, heard;
   const receive = createUploads(async audio => { heard = audio.toString(); return 'ok'; }, () => time);
@@ -34,14 +44,15 @@ test('chunked uploads reassemble in order, reject mismatches, and expire', async
   assert.equal((await receive(part(0, 'overflow'))).done, false);
 });
 
-async function fixture(t, { speech = true, failFirst = false, heard = [], deny = false, stored } = {}) {
+async function fixture(t, { speech = true, failFirst = false, heard = [], deny = false, stored, gone = [], narrow = false, dockFails = false } = {}) {
   const dom = new JSDOM('<main></main>', { url: 'http://127.0.0.1/', pretendToBeVisual: true });
   const ctrl = new AbortController();
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   if (stored) window.localStorage.setItem('agent-voice-room:sessions', JSON.stringify(stored));
+  window.matchMedia = () => ({ matches: narrow });
   const calls = [], opened = [], created = [], recorders = [], uploads = [], tracks = [];
-  let page, observer, permit;
+  let page, observer, permit, notify;
   const media = speech ? { getUserMedia: async () => {
     if (deny) throw Object.assign(new Error('no'), { name: 'NotAllowedError' });
     if (permit) await permit.promise;
@@ -70,11 +81,12 @@ async function fixture(t, { speech = true, failFirst = false, heard = [], deny =
         if (next instanceof Error) return { ok: false, error: next.message };
         return { ok: true, result: { done: true, text: next ?? '' } };
       }
+      if (method === 'sessions.describe') return { session: gone.includes(args.key) ? null : { key: args.key } };
       calls.push([method, args]);
       if (failFirst && calls.length === 1) throw new Error('Disconnected');
     },
-    subscribe: () => () => {},
-    dock: { openSession: input => opened.push(input) },
+    subscribe: listener => { notify = listener; return () => {}; },
+    dock: { openSession: input => { if (dockFails) throw new Error('no dock'); opened.push(input); } },
     ui: { registerPage: (input) => { page = input; return () => {}; }, registerNavigation: () => () => {} },
   };
   const disable = plugin.activate(host);
@@ -86,7 +98,7 @@ async function fixture(t, { speech = true, failFirst = false, heard = [], deny =
   const tap = async control => { await pointer(control, 'pointerdown'); await pointer(control, 'pointerup'); };
   const button = text => [...document.querySelectorAll('button')].find(el => el.textContent === text);
   const holdPermission = () => { let resolve; const promise = new Promise(done => { resolve = done; }); permit = { promise }; return resolve; };
-  return { ctrl, calls, created, opened, recorders, uploads, tracks, get, submit, pointer, tap, button, holdPermission, observe: value => observer(value) };
+  return { ctrl, host, calls, created, opened, recorders, uploads, tracks, get, submit, pointer, tap, button, holdPermission, notify: () => notify(), observe: value => observer(value) };
 }
 
 test('holding and releasing uploads the recording and shows it for review without sending', async t => {
@@ -180,4 +192,50 @@ test('view disposal releases the microphone and cannot upload', async t => {
   assert.equal(f.tracks[0].stopped, true);
   assert.equal(f.uploads.length, 0);
   assert.equal(f.get('.agent-voice-room'), null);
+});
+
+test('an agent list change keeps the recording that is in progress', async t => {
+  const g = await fixture(t, { heard: ['still here'] });
+  await g.tap(g.get('article .avr-mic'));
+  g.host.agents.rows = [...agents, { id: 'new', name: 'New Agent' }];
+  g.notify();
+  await flush();
+  assert.equal(g.get('h2').textContent, 'Agents (3)');
+  assert.equal(g.recorders[0].state, 'recording');
+  await g.tap(g.get('form .avr-mic'));
+  assert.equal(g.get('textarea').value, 'still here');
+});
+
+test('a swipe on a microphone discards; a lost pointer without movement keeps recording', async t => {
+  const f = await fixture(t, { heard: [] });
+  const mic = f.get('.avr-mic');
+  const touch = async (type, y = 0) => { mic.dispatchEvent(Object.assign(new window.Event(type, { cancelable: true }), { isPrimary: true, button: 0, pointerId: 1, pointerType: 'touch', clientX: 0, clientY: y })); await flush(); };
+  await touch('pointerdown');
+  await touch('pointermove', 40);
+  await touch('pointercancel', 40);
+  assert.equal(f.tracks[0].stopped, true);
+  assert.equal(f.uploads.length, 0);
+  assert.equal(mic.dataset.phase, 'idle');
+});
+
+test('deleted sessions are forgotten and replaced on the next send', async t => {
+  const f = await fixture(t, { stored: { ops: 'agent:ops:gone' }, gone: ['agent:ops:gone'] });
+  await flush();
+  f.get('select').value = 'ops';
+  f.get('textarea').value = 'hello';
+  await f.submit();
+  assert.equal(f.created.length, 1);
+  assert.equal(f.calls[0][1].sessionKey, 'agent:ops:test');
+});
+
+test('phones stay in the room after sending; a dock failure never reads as a failed send', async t => {
+  for (const [options, expected] of [[{ narrow: true }, /Tap Open chat/], [{ dockFails: true }, /^Sent to Alex, but/]]) {
+    const f = await fixture(t, options);
+    f.get('select').value = 'ops';
+    f.get('textarea').value = 'hello';
+    await f.submit();
+    assert.match(f.get('form output').textContent, expected);
+    assert.equal(f.get('textarea').value, '');
+    assert.equal(f.opened.length, 0);
+  }
 });

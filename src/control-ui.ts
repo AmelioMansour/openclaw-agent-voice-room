@@ -2,12 +2,15 @@ import { defineControlUiPlugin, type ControlUiHost, type ControlUiSession } from
 import { createFeatureClient, type FeatureClientContract } from 'openclaw/plugin-sdk/feature-contract';
 import type { contract } from './contract.js';
 import { CHUNK_CHARS, MAX_CHUNKS, MAX_TEXT, PAGE, resolveName, titleFor } from './routing.js';
-import { canRecord, describeMicError, startRecording, toBase64, toUploadable, type Capture } from './recorder.js';
+import { canRecord, describeMicError, MAX_SECONDS, startRecording, toBase64, toUploadable, type Capture } from './recorder.js';
 import './control-ui.css';
 
 const client = { pluginId: PAGE, operations: { transcribe: { kind: 'action' } } } satisfies FeatureClientContract<typeof contract>;
 const HOLD_MS = 600;
 const STORE = 'agent-voice-room:sessions';
+const DRAFT = 'agent-voice-room:draft';
+const SCROLL_MS = 500;
+const TRANSCRIBE_TIMEOUT_MS = 90_000;
 const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string) => {
   const el = document.createElement(tag);
   if (text) el.textContent = text;
@@ -78,6 +81,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   const actions = node('div');
   actions.className = 'avr-actions';
   actions.append(send, open);
+  note.textContent = 'Ready to record or type.';
   form.append(micRow, note, recipientLabel, draft, actions, privacy);
   root.append(header, form, rosterHeader, roster);
   frame.append(root);
@@ -87,6 +91,25 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   try { for (const [id, key] of Object.entries(JSON.parse(window.localStorage.getItem(STORE) ?? '{}'))) if (typeof key === 'string') keys.set(id, key); }
   catch { /* storage unavailable: sessions last for this view only */ }
   const remember = () => { try { window.localStorage.setItem(STORE, JSON.stringify(Object.fromEntries(keys))); } catch { /* optional */ } };
+  for (const [id, key] of keys) {
+    void host.request<{ session?: { archived?: boolean } | null }>('sessions.describe', { key }).then(found => {
+      if (!alive() || keys.get(id) !== key || (found?.session && !found.session.archived) || found?.session === undefined) return;
+      keys.delete(id);
+      remember();
+      update();
+    }, () => { /* keep it; status can be checked on the next visit */ });
+  }
+  let wanted = '';
+  try {
+    const saved = JSON.parse(window.sessionStorage.getItem(DRAFT) ?? '{}');
+    if (typeof saved.text === 'string') draft.value = saved.text.slice(0, MAX_TEXT);
+    if (typeof saved.agentId === 'string') wanted = saved.agentId;
+  } catch { /* storage unavailable */ }
+  const keepDraft = () => {
+    if (!cards.size) return;
+    try { window.sessionStorage.setItem(DRAFT, JSON.stringify({ text: draft.value, agentId: recipient.value })); } catch { /* optional */ }
+  };
+  let micGranted = false;
   let sessions: readonly ControlUiSession[] = [];
   type Take = { button: HTMLButtonElement; agentId?: string; phase: 'starting' | 'recording' | 'transcribing'; holding: boolean; startedAt: number; capture?: Capture; tick?: number };
   let active: Take | undefined;
@@ -104,8 +127,9 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   function update() {
     if (!alive()) return;
     const selected = Boolean(host.agents.rows.some(row => row.id === recipient.value));
-    const blocked = (control: HTMLButtonElement) => !supported || busy || (!!active && (active.button !== control || active.phase !== 'recording'));
-    nameMic.disabled = !cards.size || blocked(nameMic);
+    const blocked = (control: HTMLButtonElement) => !supported || busy || (!!active && (active.button !== control || active.phase === 'transcribing'));
+    nameMic.disabled = (!cards.size && !active) || blocked(nameMic);
+    keepDraft();
     cancel.hidden = !active;
     again.hidden = !failedAudio || !!active;
     paint(nameMic, 'Hold to say a name');
@@ -128,7 +152,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
       card.activity.dataset.state = working ? 'active' : row?.status === 'failed' && !statusUnavailable ? 'error' : 'idle';
     }
   }
-  const clock = (ms: number) => `0:${String(Math.floor(ms / 1000)).padStart(2, '0')}`;
+  const clock = (ms: number) => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
   function paint(control: HTMLButtonElement, idle: string) {
     const take = active?.button === control ? active : undefined;
     const label = !take ? idle : take.phase === 'starting' ? 'Starting…' : take.phase === 'transcribing' ? 'Transcribing…' : `Stop ${clock(Date.now() - take.startedAt)}`;
@@ -147,6 +171,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   }
   async function transcribe(recorded: Blob) {
     const audio = await toUploadable(recorded);
+    if (!audio) return null;
     const data = await toBase64(audio);
     const total = Math.ceil(data.length / CHUNK_CHARS);
     if (total > MAX_CHUNKS) throw new Error('That recording is too large. Try a shorter message.');
@@ -160,14 +185,15 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   function review(text: string, agentId?: string) {
     const route = agentId ? { agentId, text } : resolveName(text, host.agents.rows);
     const existing = draft.value.trim();
+    const unmatched = !route.agentId;
     if (route.agentId) recipient.value = route.agentId;
     draft.value = [existing, route.text].filter(Boolean).join(' ').slice(0, draft.maxLength);
     const agent = host.agents.rows.find(row => row.id === recipient.value);
-    say(!agent ? 'No agent name matched. Choose who to send to.' : draft.value ? `Review, then send to ${titleFor(agent)}.` : `${titleFor(agent)} selected. Add a message.`);
+    say(!agent ? 'No agent name matched. Choose who to send to.' : unmatched ? `No agent name heard. Still addressed to ${titleFor(agent)}.` : draft.value ? `Review, then send to ${titleFor(agent)}.` : `${titleFor(agent)} selected. Add a message.`);
     update();
     form.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
   }
-  async function finish(take: Take, audio: Blob) {
+  async function finish(take: Take, audio: Blob, limited = false) {
     if (!alive() || active !== take) return;
     window.clearInterval(take.tick);
     if (!audio.size) { endTake('Nothing was recorded. Try again.'); return; }
@@ -175,12 +201,21 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     say('Transcribing…');
     update();
     try {
-      const text = await transcribe(audio);
+      let timer = 0;
+      const text = await Promise.race([
+        transcribe(audio),
+        new Promise<never>((_, reject) => { timer = window.setTimeout(() => reject(new Error('The Gateway took too long to answer.')), TRANSCRIBE_TIMEOUT_MS); }),
+      ]).finally(() => window.clearTimeout(timer));
       if (!alive() || active !== take) return;
       active = undefined;
       failedAudio = undefined;
-      if (text) review(text, take.agentId);
-      else { say('No speech heard. Try again a little closer to the mic.'); update(); }
+      if (text) {
+        review(text, take.agentId);
+        if (limited) say(`Stopped at ${MAX_SECONDS} seconds. ${note.textContent}`);
+      } else {
+        say(text === null ? 'No sound was picked up. Check your microphone and try again.' : 'No speech heard. Try again a little closer to the mic.');
+        update();
+      }
     } catch (error) {
       if (!alive() || active !== take) return;
       active = undefined;
@@ -198,14 +233,15 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     update();
     try {
       const capture = await startRecording(
-        audio => void finish(take, audio),
+        (audio, limited) => void finish(take, audio, limited),
         message => { if (active === take) endTake(message); },
       );
       if (!alive() || active !== take) { capture.cancel(); return; }
+      micGranted = true;
       take.capture = capture;
       take.phase = 'recording';
       take.startedAt = Date.now();
-      take.tick = window.setInterval(() => paint(control, ''), 500);
+      take.tick = window.setInterval(() => paint(take.button, ''), 500);
       say(take.holding ? 'Listening… release to review.' : 'Listening… tap Stop when done.');
       update();
     } catch (error) {
@@ -226,24 +262,34 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   }
   function bindMic(control: HTMLButtonElement, id?: string) {
     control.setAttribute('aria-pressed', 'false');
+    let down = { at: 0, x: 0, y: 0, touch: false, moved: false };
     control.onpointerdown = (event) => {
       if (event.isPrimary === false || event.button > 0 || control.disabled) return;
       try { control.setPointerCapture?.(event.pointerId); } catch { /* pointer already released */ }
+      down = { at: Date.now(), x: event.clientX, y: event.clientY, touch: event.pointerType === 'touch', moved: false };
       press(control, id, true);
     };
+    control.onpointermove = (event) => { if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) down.moved = true; };
     control.onpointerup = () => release(control);
     // A permission prompt or system gesture can take the pointer away. Keep recording; the user taps Stop.
-    control.onpointercancel = control.onlostpointercapture = () => {
+    const lost = () => {
       if (active?.button !== control || !active.holding) return;
       active.holding = false;
       if (active.phase === 'recording') say('Listening… tap Stop when done.');
     };
+    control.onlostpointercapture = lost;
+    control.onpointercancel = () => {
+      const scrolled = down.touch && (down.moved || (micGranted && Date.now() - down.at < SCROLL_MS));
+      if (scrolled && active?.button === control && active.holding) endTake('');
+      else lost();
+    };
+    control.onkeydown = (event) => { if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault(); };
     // Keyboard and assistive-technology activation arrive as a click without a pointer.
     control.onclick = (event) => { if (event.detail === 0) press(control, id, false); };
     control.oncontextmenu = (event) => event.preventDefault();
   }
   bindMic(nameMic);
-  cancel.onclick = () => endTake('Recording discarded.');
+  cancel.onclick = () => { failedAudio = undefined; endTake('Recording discarded.'); };
   again.onclick = () => {
     const saved = failedAudio;
     if (!saved || active || busy) return;
@@ -259,8 +305,8 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     const signature = JSON.stringify(agents.map(agent => [agent.id, titleFor(agent)]));
     if (signature !== agentSignature) {
       agentSignature = signature;
-      endTake('Agent list changed. Record again.');
-      const old = recipient.value;
+      if (active && active.button !== again) { active.button = nameMic; active.holding = false; }
+      const old = recipient.value || wanted;
       roster.replaceChildren();
       recipient.replaceChildren(Object.assign(node('option', 'Choose an agent'), { value: '' }));
       cards.clear();
@@ -306,6 +352,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
         cards.set(agent.id, { mic, activity, progress, select, chat, full, card, detail });
       }
       recipient.value = agents.some(row => row.id === old) ? old : '';
+      if (agents.length) wanted = '';
     }
     update();
   }
@@ -335,9 +382,19 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
         draft.value = '';
         say(`Message accepted for ${titleFor(agent)}. Follow the reply in chat.`);
       }
-      if (action !== 'full' && host.dock) host.dock.openSession({ sessionKey: key, agentId: agent.id, label: titleFor(agent), context: { page: PAGE } });
-      else host.sessions.open({ sessionKey: key });
-      if (!submit) say(`Opened ${titleFor(agent)}.`);
+      update();
+      // On a phone the chat dock covers the whole room, so only open it when asked.
+      if (submit && window.matchMedia?.('(max-width: 768px)').matches) {
+        say(`Sent to ${titleFor(agent)}. Tap Open chat to read the reply.`);
+        return;
+      }
+      try {
+        if (action !== 'full' && host.dock) host.dock.openSession({ sessionKey: key, agentId: agent.id, label: titleFor(agent), context: { page: PAGE } });
+        else host.sessions.open({ sessionKey: key });
+        if (!submit) say(`Opened ${titleFor(agent)}.`);
+      } catch {
+        say(submit ? `Sent to ${titleFor(agent)}, but the chat could not open here. Find it in your sessions.` : 'The chat could not open here. Find it in your sessions.');
+      }
     } catch (error) {
       if (/archived|not found|unknown session/i.test(String(error))) { keys.delete(agent.id); remember(); }
       say(`Room action could not be confirmed: ${host.redact(error instanceof Error ? error.message : String(error))}`);
@@ -347,7 +404,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   form.onsubmit = (event) => { event.preventDefault(); void interact('send'); };
   open.onclick = () => void interact('chat');
   const sub = host.sessions.observe({ configuredAgentsOnly: true, limit: 100 }, ({ result, error }) => {
-    sessions = result?.sessions ?? [];
+    if (result) sessions = result.sessions;
     statusUnavailable = Boolean(error);
     update();
   });
