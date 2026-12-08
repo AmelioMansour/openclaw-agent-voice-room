@@ -1,14 +1,42 @@
-.agent-voice-room { max-width: 74rem; padding: 1.5rem; margin: 0 auto; display: grid; gap: 0.9rem; }
-.agent-voice-room h1, .agent-voice-room h2, .agent-voice-room p { margin: 0; }
-.agent-voice-room .avr-roster { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: 0.75rem; }
-.agent-voice-room article { padding: 1rem; border: 1px solid var(--border, #8887); border-radius: 0.8rem; display: grid; gap: 0.5rem; overflow-wrap: anywhere; }
-.agent-voice-room article h2 { font-size: 1.15rem; }
-.agent-voice-room form { display: grid; gap: 0.65rem; }
-.agent-voice-room .avr-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.agent-voice-room button, .agent-voice-room select, .agent-voice-room textarea { border: 1px solid var(--border, #8887); background: var(--card, transparent); color: inherit; border-radius: 0.5rem; padding: 0.6rem; font: inherit; }
-.agent-voice-room button { justify-self: start; cursor: pointer; }
-.agent-voice-room button:disabled { opacity: 0.55; cursor: not-allowed; }
-.agent-voice-room button[aria-pressed] { touch-action: none; user-select: none; }
-.agent-voice-room button[aria-pressed='true'] { outline: 2px solid #ef6464; }
-.agent-voice-room textarea { width: 100%; resize: vertical; box-sizing: border-box; }
-.agent-voice-room output { overflow-wrap: anywhere; }
+.avr-frame { container-type: inline-size; box-sizing: border-box; inline-size: 100%; max-inline-size: 100%; min-inline-size: 0; }
+.agent-voice-room { --avr-line: var(--border, #8885); --avr-muted: var(--muted-foreground, currentColor); box-sizing: border-box; inline-size: 100%; max-inline-size: 72rem; min-inline-size: 0; margin-inline: auto; padding: .65rem clamp(.55rem, 2cqi, 1.35rem) 1rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; overflow-wrap: anywhere; }
+.agent-voice-room *, .agent-voice-room *::after { box-sizing: border-box; }
+.agent-voice-room [hidden] { display: none !important; }
+.agent-voice-room h1, .agent-voice-room h2, .agent-voice-room h3, .agent-voice-room p { margin: 0; }
+.agent-voice-room h1 { font-size: clamp(1.2rem, 4cqi, 1.75rem); line-height: 1.16; }
+.agent-voice-room h2 { font-size: 1rem; }
+.agent-voice-room h3 { font-size: .98rem; line-height: 1.2; min-inline-size: 0; }
+.agent-voice-room .avr-heading p, .agent-voice-room .avr-muted { font-size: .81rem; color: var(--avr-muted); }
+.agent-voice-room .avr-heading p { margin-block-start: .22rem; }
+.agent-voice-room .avr-roster-heading, .agent-voice-room .avr-agent-heading { display: flex; justify-content: space-between; align-items: center; gap: .35rem .55rem; flex-wrap: wrap; }
+.agent-voice-room .avr-roster { display: grid; grid-template-columns: minmax(0, 1fr); gap: .48rem; align-items: start; }
+.agent-voice-room article, .agent-voice-room form { min-inline-size: 0; border: 1px solid var(--avr-line); background: var(--card, transparent); border-radius: .7rem; display: grid; grid-template-columns: minmax(0, 1fr); padding: .55rem .65rem; gap: .36rem; }
+.agent-voice-room article[data-selected='true'] { border-color: var(--accent, #6c84dd); }
+.agent-voice-room article output { border: 1px solid var(--avr-line); border-radius: 1rem; padding: .14rem .42rem; font-size: .72rem; }
+.agent-voice-room article output[data-state='active'] { border-color: var(--accent, #6c84dd); }
+.agent-voice-room article output[data-state='error'] { border-color: #db5555; }
+.agent-voice-room .avr-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .32rem; min-inline-size: 0; }
+.agent-voice-room button, .agent-voice-room select, .agent-voice-room textarea { border: 1px solid var(--avr-line); background: var(--background, transparent); color: inherit; border-radius: .5rem; font: inherit; max-inline-size: 100%; min-inline-size: 0; }
+.agent-voice-room button, .agent-voice-room summary, .agent-voice-room .avr-toggle { min-block-size: 44px; padding: .25rem .48rem; cursor: pointer; }
+.agent-voice-room button { display: inline-flex; align-items: center; justify-content: center; gap: .3rem; font-size: .82rem; line-height: 1.15; text-align: start; white-space: normal; }
+.agent-voice-room button:not(:disabled):hover, .agent-voice-room summary:hover { background: var(--muted, #8882); }
+.agent-voice-room button:disabled { opacity: .5; cursor: not-allowed; }
+.agent-voice-room button:focus-visible, .agent-voice-room summary:focus-visible, .agent-voice-room select:focus-visible, .agent-voice-room textarea:focus-visible { outline: 2px solid var(--accent, #6c84dd); outline-offset: 2px; }
+.agent-voice-room .avr-primary { background: #a72037; color: #fff; border-color: transparent; }
+.agent-voice-room .avr-primary:not(:disabled):hover { background: #8f1a30; }
+.agent-voice-room button svg { display: block; inline-size: .96rem; block-size: .96rem; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
+.agent-voice-room button[aria-pressed] { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.agent-voice-room button[aria-pressed='true'] { box-shadow: inset 0 0 0 2px var(--accent, #6c84dd); }
+.agent-voice-room .avr-toggle { display: inline-flex; align-items: center; gap: .36rem; font-size: .85rem; }
+.agent-voice-room label:not(.avr-toggle) { min-inline-size: 0; font-size: .81rem; display: grid; gap: .18rem; }
+.agent-voice-room select, .agent-voice-room textarea { inline-size: 100%; font-size: max(16px, 1em); padding: .32rem .48rem; }
+.agent-voice-room select { min-block-size: 44px; }
+.agent-voice-room textarea { min-block-size: 3.3rem; resize: vertical; }
+.agent-voice-room form output { font-size: .81rem; }
+.agent-voice-room form output:empty { display: none; }
+.agent-voice-room details { min-inline-size: 0; border-block-start: 1px solid var(--avr-line); }
+.agent-voice-room summary { align-content: center; font-size: .82rem; color: var(--avr-muted); }
+.agent-voice-room details small { display: block; padding: 0 .48rem .3rem; }
+.agent-voice-room progress { display: block; inline-size: 100%; min-inline-size: 0; block-size: .32rem; accent-color: var(--accent, #6c84dd); }
+@container (min-width: 36rem) { .agent-voice-room .avr-roster { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container (min-width: 61rem) { .agent-voice-room .avr-roster { grid-template-columns: repeat(3, minmax(0, 1fr)); } }

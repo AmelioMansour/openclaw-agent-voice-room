@@ -67,7 +67,7 @@ test('bundled page routes held speech only after review, docks chat, and shows a
   assert.equal(f.opened[0].agentId, 'research');
   f.observer({ result: { sessions: [{ key: 'agent:research:test', status: 'running' }] } });
   assert.equal(f.get('article:nth-child(2) progress').hidden, false);
-  f.speak(f.get('article button[aria-pressed]'), 'A direct note');
+  f.speak(f.get('article button[aria-label="Hold to talk to Alex"]'), 'A direct note');
   assert.equal(f.get('select').value, 'ops');
   assert.equal(f.get('textarea').value, 'A direct note');
 });
