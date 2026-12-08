@@ -1,0 +1,44 @@
+{
+  "name": "openclaw-plugin-agent-voice-room",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && openclaw plugins build",
+    "validate": "openclaw plugins validate --json",
+    "pack": "openclaw plugins pack --json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "openclaw": "2026.12.4"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "jsdom": "31.0.1",
+    "openclaw": "2026.12.4",
+    "typescript": "7.0.2"
+  },
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "controlUi": "./src/control-ui.ts",
+    "compat": {
+      "pluginApi": ">=2026.12.4"
+    },
+    "build": {
+      "openclawVersion": "2026.12.4"
+    }
+  },
+  "license": "MIT",
+  "description": "Push-to-talk and name routing in the OpenClaw Control UI",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AmelioMansour/openclaw-agent-voice-room.git"
+  }
+}
