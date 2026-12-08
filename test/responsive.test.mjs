@@ -6,90 +6,62 @@ import { chromium, webkit } from 'playwright';
 const read = path => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
 const { controlUi } = JSON.parse(await read('openclaw.plugin.json'));
 const [js, css] = await Promise.all([read(controlUi.entry), read(controlUi.styles[0])]);
-const fixture = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;font:16px system-ui}main{display:flex;min-width:0} #mount{flex:1;min-width:0}</style><link rel="stylesheet" href="/room.css"><main><div id="mount"></div></main>
+const names = ['Furniture Store', 'Furniture Site', 'Furniture Ads', 'Furniture Quo', 'Furniture Social Media', 'LongAgentName'.repeat(8)];
+const fixture = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;font:16px system-ui}main{height:100vh;overflow:auto}</style><link rel="stylesheet" href="/room.css"><main><div id="mount" style="height:100%"></div></main>
 <script type="module">
 import plugin from '/room.js';
-window.log=[];
-Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>{log.push('mic');return {getTracks:()=>[{stop(){}}]};}}});
-window.MediaRecorder=class{static isTypeSupported(){return true;}constructor(){this.state='inactive';this.mimeType='audio/mp4';}start(){this.state='recording';}stop(){this.state='inactive';this.ondataavailable({data:new Blob(['x'.repeat(64)],{type:'audio/mp4'})});this.onstop();}};
-const agents=[{id:'ops',name:'Operations'},{id:'r'.repeat(120),name:'LongAgentName'.repeat(18)},{id:'other',name:'Research Support'}];
-const host={pluginId:'agent-voice-room',signal:new AbortController().signal,connection:{connected:true},onEvent:()=>()=>{},locale:'en-US',redact:String,agents:{rows:agents,refresh:async()=>{log.push('refresh agents');}},sessions:{create:async ({agentId})=>{log.push('create '+agentId);return 'agent:'+agentId+':test';},open:({sessionKey})=>log.push('full '+sessionKey), observe:(_,fn)=>{window.setRoomStatus=(status,error)=>fn({result:{sessions:[{key:'agent:ops:test',status}]},error});return{refresh:async()=>{log.push('refresh sessions');},dispose(){}};}},dock:{openSession:({sessionKey})=>log.push('dock '+sessionKey)},request:async(method,args)=>{if(method==='sessions.describe')return{session:{}};if(method==='plugins.sessionAction')return{ok:true,result:{done:true,text:window.transcript}};log.push([method,args.message]);},subscribe:()=>()=>{},ui:{registerPage:(page)=>{page.mount(document.querySelector('#mount'),{host,signal:new AbortController().signal});return ()=>{};},registerNavigation:()=>()=>{}}};
+const agents=${JSON.stringify(names)}.map((name,i)=>({id:'a'+i,name}));
+localStorage.setItem('agent-voice-room:members', JSON.stringify(agents.map(a=>a.id)));
+const signal=new AbortController().signal;
+const host={pluginId:'agent-voice-room',signal,connection:{connected:true},onEvent:()=>()=>{},redact:String,
+agents:{rows:agents,refresh:async()=>{}},sessions:{create:async()=>'k',open(){},observe:()=>({refresh:async()=>{},dispose(){}})},dock:{openSession(){}},subscribe:()=>()=>{},
+request:async method=>method==='chat.history'?{messages:[],sessionInfo:{hasActiveRun:true}}:{session:{}},
+ui:{registerPage:page=>{page.mount(document.querySelector('#mount'),{host,signal});return()=>{};},registerNavigation:()=>()=>{}}};
 plugin.activate(host);
 </script>`;
+
 for (const [engine, type] of Object.entries({ chromium, webkit })) {
-  test(`${engine}: narrow phone, phone, tablet, desktop and narrow dock`, {timeout: 60000}, async t => {
+  test(`${engine}: gallery, controls, prompt and room editor fit phone, tablet and desktop`, { timeout: 60000 }, async t => {
     const browser = await type.launch();
     t.after(() => browser.close());
-    const page = await browser.newPage({ hasTouch: true, viewport: {width: 320,height: 780} });
+    const page = await browser.newPage({ hasTouch: true, viewport: { width: 320, height: 700 } });
     const errors = [];
-    page.on('pageerror', e => errors.push(e.message));
+    page.on('pageerror', error => errors.push(error.message));
     await page.route('http://127.0.0.1:49197/**', route => {
       const path = new URL(route.request().url()).pathname;
-      return route.fulfill(path === '/room.js' ? {body:js,contentType:'text/javascript'} : path === '/room.css' ? {body:css,contentType:'text/css'} : {body:fixture,contentType:'text/html'});
+      return route.fulfill(path === '/room.js' ? { body: js, contentType: 'text/javascript' } : path === '/room.css' ? { body: css, contentType: 'text/css' } : { body: fixture, contentType: 'text/html; charset=utf-8' });
     });
     await page.goto('http://127.0.0.1:49197/');
-    await page.getByRole('heading', {name:'Agent Voice Room'}).waitFor();
-    for (const [width, columns, pane] of [[320,1],[390,1],[768,2],[1280,3],[1280,1,350]]) {
-      await page.setViewportSize({width,height:800});
-      await page.locator('#mount').evaluate((el, pane) => {el.parentElement.style.width=pane?pane+'px':'';},pane);
-      const layout=await page.locator('.agent-voice-room').evaluate(el=>({w:el.clientWidth,scroll:el.scrollWidth,body:document.documentElement.scrollWidth,cols:getComputedStyle(el.querySelector('.avr-roster')).gridTemplateColumns.split(' ').length}));
-      assert.ok(layout.scroll <= layout.w+1, JSON.stringify(layout));
-      assert.ok(layout.body <= width, JSON.stringify(layout));
-      assert.equal(layout.cols,columns);
+    await page.locator('.avr-tile').first().waitFor();
+    // Open the type box and the "who should get this?" prompt so both are measured.
+    await page.getByRole('button', { name: 'Type', exact: true }).tap();
+    await page.getByRole('textbox', { name: 'Type to the room' }).fill('what is the status of the launch');
+    await page.locator('.avr-typing').getByRole('button', { name: 'Send' }).tap();
+    await page.locator('.avr-chooser').waitFor();
+    // Every choice must be on screen and tappable, not hidden behind the bottom bar.
+    for (const name of ['Select all', 'Discard']) {
+      const control = page.locator('.avr-chooser').getByRole('button', { name });
+      await control.scrollIntoViewIfNeeded();
+      assert.equal(await control.evaluate(el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }), true, name);
     }
-    await page.setViewportSize({width:390,height:800});
-    await page.locator('#mount').evaluate(el=>{el.parentElement.style.width='';});
-    const nameMic=page.locator('form .avr-mic');
-    assert.equal(await nameMic.isDisabled(),false);
-    const hold=async (locator,text)=>{
-      await page.evaluate(text=>window.transcript=text,text);
-      await locator.scrollIntoViewIfNeeded();
-      const box=await locator.boundingBox();
-      await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
-      await page.mouse.down();
-      await page.waitForFunction(()=>document.querySelector('.avr-mic[aria-pressed=true]'));
-      await page.waitForTimeout(800);
-      await page.mouse.up();
-      await page.waitForFunction(()=>!document.querySelector('.avr-mic:not([data-phase=idle])'));
-    };
-    const draft=page.getByRole('textbox',{name:'Message draft'});
-    await hold(nameMic,'Hey Operations, report status');
-    assert.equal(await draft.inputValue(),'report status');
-    assert.equal(await page.getByRole('combobox').inputValue(),'ops');
-    assert.equal(await page.evaluate(()=>log.some(Array.isArray)),false);
-    await page.getByRole('button',{name:'Send message'}).tap();
-    // At phone width the dock would cover the room, so sending stays put until Open chat.
-    await page.waitForFunction(()=>/Tap Open chat/.test(document.querySelector('form output').textContent));
-    assert.equal(await page.evaluate(()=>log.some(x=>typeof x==='string'&&x.startsWith('dock'))),false);
-    await page.locator('form').getByRole('button',{name:'Open chat'}).tap();
-    await page.waitForFunction(()=>log.includes('dock agent:ops:test'));
-    assert.equal(await draft.inputValue(),'');
-    const ops=page.locator('article').first();
-    const bar=ops.locator('progress');
-    for (const [state,error,expected,visible] of [['queued',null,'Queued',true],['running',null,'Running',true],['done',null,'Done',false],['failed',null,'Failed',false],['running','offline','Status unavailable',false]]) {
-      await page.evaluate(([state,error])=>window.setRoomStatus(state,error),[state,error]);
-      assert.equal(await ops.locator('output').textContent(),expected);
-      assert.equal(await bar.isVisible(),visible);
+    for (const [width, height, columns] of [[320, 700, 2], [390, 800, 2], [768, 900, 3], [1280, 850, 4]]) {
+      await page.setViewportSize({ width, height });
+      const layout = await page.evaluate(() => {
+        const room = document.querySelector('.agent-voice-room');
+        const dock = room.querySelector('.avr-dock').getBoundingClientRect();
+        return { overflow: room.scrollWidth - room.clientWidth, columns: getComputedStyle(room.querySelector('.avr-stage')).gridTemplateColumns.split(' ').length, dockBottom: Math.round(dock.bottom), small: [...room.querySelectorAll('button')].filter(b => b.offsetParent && b.getBoundingClientRect().height < 35.5).map(b => b.textContent) };
+      });
+      assert.ok(layout.overflow <= 1, `${width}: overflow ${layout.overflow}`);
+      assert.equal(layout.columns, columns, `${width}`);
+      assert.ok(Math.abs(layout.dockBottom - height) <= 2, `${width}: controls stay at the bottom (${layout.dockBottom}/${height})`);
+      assert.deepEqual(layout.small, []);
     }
-    await hold(ops.locator('.avr-mic'),'One more');
-    assert.equal(await draft.inputValue(),'One more');
-    await draft.fill('');
-    await ops.getByRole('button',{name:'Message Operations'}).tap();
-    assert.equal(await page.evaluate(()=>document.activeElement?.tagName),'TEXTAREA');
-    const details=ops.locator('summary');
-    await details.tap();
-    assert.equal(await ops.locator('details').getAttribute('open'),'');
-    await ops.getByRole('button',{name:'Open chat'}).tap();
-    await page.waitForFunction(()=>log.filter(x=>x==='dock agent:ops:test').length===2);
-    await ops.getByRole('button',{name:'Full session'}).tap();
-    await page.waitForFunction(()=>log.includes('full agent:ops:test'));
-    await details.tap();
-    assert.equal(await ops.getByRole('button',{name:'Full session'}).isVisible(),false);
-    await page.locator('form').getByRole('button',{name:'Open chat'}).tap();
-    await page.waitForFunction(()=>log.filter(x=>x==='dock agent:ops:test').length===3);
-    await page.getByRole('button',{name:'Refresh agents'}).tap();
-    await page.waitForFunction(()=>log.includes('refresh sessions'));
-    assert.equal(await page.evaluate(()=>log.filter(x=>x==='create ops').length),1);
-    assert.deepEqual(errors,[]);
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.getByRole('button', { name: 'Edit room' }).tap();
+    const panel = await page.locator('.avr-panel').boundingBox();
+    assert.ok(panel.x >= 0 && panel.x + panel.width <= 390 && panel.y >= 0 && panel.y + panel.height <= 700, JSON.stringify(panel));
+    await page.getByRole('button', { name: 'Done' }).tap();
+    assert.equal(await page.locator('.avr-sheet').count(), 0);
+    assert.deepEqual(errors, []);
   });
 }

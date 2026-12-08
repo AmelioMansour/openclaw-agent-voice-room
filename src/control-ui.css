@@ -1,45 +1,74 @@
-.avr-frame { container-type: inline-size; box-sizing: border-box; inline-size: 100%; max-inline-size: 100%; min-inline-size: 0; }
-.agent-voice-room { --avr-line: var(--border, #8885); --avr-muted: var(--muted-foreground, currentColor); box-sizing: border-box; inline-size: 100%; max-inline-size: 72rem; min-inline-size: 0; margin-inline: auto; padding: .65rem clamp(.55rem, 2cqi, 1.35rem) 1rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; overflow-wrap: anywhere; }
+.avr-frame { container-type: inline-size; box-sizing: border-box; inline-size: 100%; min-inline-size: 0; block-size: 100%; }
+.agent-voice-room { --avr-line: var(--border, #8885); --avr-live: #d62f45; --avr-brand: #a72037; box-sizing: border-box; display: flex; flex-direction: column; gap: .6rem; inline-size: 100%; max-inline-size: 74rem; min-block-size: 100%; margin-inline: auto; padding: .6rem clamp(.55rem, 2cqi, 1.25rem) 0; overflow-wrap: anywhere; }
 .agent-voice-room *, .agent-voice-room *::after { box-sizing: border-box; }
 .agent-voice-room [hidden] { display: none !important; }
-.agent-voice-room h1, .agent-voice-room h2, .agent-voice-room h3, .agent-voice-room p { margin: 0; }
-.agent-voice-room h1 { font-size: clamp(1.2rem, 4cqi, 1.75rem); line-height: 1.16; }
-.agent-voice-room h2 { font-size: 1rem; }
-.agent-voice-room h3 { font-size: .98rem; line-height: 1.2; min-inline-size: 0; }
-.agent-voice-room .avr-heading p, .agent-voice-room .avr-muted { font-size: .81rem; color: var(--avr-muted); }
-.agent-voice-room .avr-heading p { margin-block-start: .22rem; }
-.agent-voice-room .avr-roster-heading, .agent-voice-room .avr-agent-heading { display: flex; justify-content: space-between; align-items: center; gap: .35rem .55rem; flex-wrap: wrap; }
-.agent-voice-room .avr-roster { display: grid; grid-template-columns: minmax(0, 1fr); gap: .48rem; align-items: start; }
-.agent-voice-room article, .agent-voice-room form { min-inline-size: 0; border: 1px solid var(--avr-line); background: var(--card, transparent); border-radius: .7rem; display: grid; grid-template-columns: minmax(0, 1fr); padding: .55rem .65rem; gap: .36rem; }
-.agent-voice-room article[data-selected='true'] { border-color: var(--accent, #6c84dd); }
-.agent-voice-room article output { border: 1px solid var(--avr-line); border-radius: 1rem; padding: .14rem .42rem; font-size: .72rem; }
-.agent-voice-room article output[data-state='active'] { border-color: var(--accent, #6c84dd); }
-.agent-voice-room article output[data-state='error'] { border-color: #db5555; }
-.agent-voice-room .avr-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .32rem; min-inline-size: 0; }
-.agent-voice-room button, .agent-voice-room select, .agent-voice-room textarea { border: 1px solid var(--avr-line); background: var(--background, transparent); color: inherit; border-radius: .5rem; font: inherit; max-inline-size: 100%; min-inline-size: 0; }
-.agent-voice-room button, .agent-voice-room summary, .agent-voice-room .avr-toggle { min-block-size: 44px; padding: .25rem .48rem; cursor: pointer; }
-.agent-voice-room button { display: inline-flex; align-items: center; justify-content: center; gap: .3rem; font-size: .82rem; line-height: 1.15; text-align: start; white-space: normal; }
-/* --muted is a text color in the host theme; tint from the current color, and only where hover exists. */
-@media (hover: hover) { .agent-voice-room button:not(:disabled):hover, .agent-voice-room summary:hover { background: color-mix(in srgb, currentColor 8%, transparent); } }
+.agent-voice-room h1, .agent-voice-room h2, .agent-voice-room p, .agent-voice-room ul, .agent-voice-room blockquote { margin: 0; }
+.agent-voice-room h1 { font-size: clamp(1.15rem, 4cqi, 1.5rem); line-height: 1.2; }
+.agent-voice-room h2 { font-size: 1.05rem; }
+.agent-voice-room .avr-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+.agent-voice-room .avr-hint { font-size: .78rem; opacity: .75; }
+
+.agent-voice-room button, .agent-voice-room input[type='text'], .agent-voice-room input[type='search'] { border: 1px solid var(--avr-line); background: var(--background, transparent); color: inherit; border-radius: .6rem; font: inherit; min-block-size: 44px; min-inline-size: 0; max-inline-size: 100%; }
+.agent-voice-room button { display: inline-flex; align-items: center; justify-content: center; gap: .35rem; padding: .3rem .7rem; font-size: .84rem; line-height: 1.2; cursor: pointer; }
+.agent-voice-room input[type='text'], .agent-voice-room input[type='search'] { inline-size: 100%; padding: .35rem .6rem; font-size: 16px; }
 .agent-voice-room button:disabled { opacity: .5; cursor: not-allowed; }
-.agent-voice-room button:focus-visible, .agent-voice-room summary:focus-visible, .agent-voice-room select:focus-visible, .agent-voice-room textarea:focus-visible { outline: 2px solid var(--accent, #6c84dd); outline-offset: 2px; }
-.agent-voice-room .avr-primary { background: #a72037; color: #fff; border-color: transparent; }
-@media (hover: hover) { .agent-voice-room .avr-primary:not(:disabled):hover { background: #8f1a30; } }
-.agent-voice-room button svg { display: block; inline-size: .96rem; block-size: .96rem; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
-.agent-voice-room .avr-mic { touch-action: pan-y; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
-.agent-voice-room button[aria-pressed='true'] { box-shadow: inset 0 0 0 2px var(--accent, #6c84dd); }
-.agent-voice-room .avr-mic { font-variant-numeric: tabular-nums; }
-.agent-voice-room button.avr-mic[data-phase='recording']:not(:disabled) { background: #a72037; border-color: transparent; color: #fff; box-shadow: none; }
-.agent-voice-room .avr-toggle { display: inline-flex; align-items: center; gap: .36rem; font-size: .85rem; }
-.agent-voice-room label:not(.avr-toggle) { min-inline-size: 0; font-size: .81rem; display: grid; gap: .18rem; }
-.agent-voice-room select, .agent-voice-room textarea { inline-size: 100%; font-size: max(16px, 1em); padding: .32rem .48rem; }
-.agent-voice-room select { min-block-size: 44px; }
-.agent-voice-room textarea { min-block-size: 3.3rem; resize: vertical; }
-.agent-voice-room form output { font-size: .81rem; }
-.agent-voice-room form output { display: block; min-block-size: 1.25em; }
-.agent-voice-room details { min-inline-size: 0; border-block-start: 1px solid var(--avr-line); }
-.agent-voice-room summary { align-content: center; font-size: .82rem; color: var(--avr-muted); }
-.agent-voice-room details small { display: block; padding: 0 .48rem .3rem; }
-.agent-voice-room progress { display: block; inline-size: 100%; min-inline-size: 0; block-size: .32rem; accent-color: var(--accent, #6c84dd); }
-@container (min-width: 36rem) { .agent-voice-room .avr-roster { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@container (min-width: 61rem) { .agent-voice-room .avr-roster { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.agent-voice-room button:focus-visible, .agent-voice-room input:focus-visible { outline: 2px solid var(--accent, #6c84dd); outline-offset: 2px; }
+.agent-voice-room button.avr-primary { background: var(--avr-brand); border-color: transparent; color: #fff; }
+.agent-voice-room button svg { display: block; inline-size: 1.05rem; block-size: 1.05rem; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
+@media (hover: hover) {
+  .agent-voice-room button:not(:disabled):not(.avr-primary):hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+  .agent-voice-room button.avr-primary:not(:disabled):hover { background: #8f1a30; }
+}
+
+/* Gallery */
+.agent-voice-room .avr-stage { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; align-content: start; }
+.agent-voice-room .avr-stage[data-count='1'] { grid-template-columns: minmax(0, 1fr); }
+@container (min-width: 40rem) { .agent-voice-room .avr-stage { grid-template-columns: repeat(3, minmax(0, 1fr)); } .agent-voice-room .avr-stage[data-count='1'], .agent-voice-room .avr-stage[data-count='2'], .agent-voice-room .avr-stage[data-count='4'] { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container (min-width: 62rem) { .agent-voice-room .avr-stage { grid-template-columns: repeat(4, minmax(0, 1fr)); } .agent-voice-room .avr-stage[data-count='3'] { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.agent-voice-room .avr-tile { position: relative; display: flex; flex-direction: column; min-inline-size: 0; border: 3px solid transparent; border-radius: 1rem; background: var(--card, #8881); box-shadow: inset 0 0 0 1px var(--avr-line); overflow: hidden; transition: border-color .12s, background .12s; }
+.agent-voice-room button.avr-face { flex: 1; flex-direction: column; justify-content: flex-start; gap: .2rem; inline-size: 100%; min-block-size: 7rem; padding: .6rem .5rem; border: 0; border-radius: 0; background: transparent; text-align: center; touch-action: pan-y; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.agent-voice-room .avr-avatar { display: grid; place-items: center; inline-size: 2.6rem; block-size: 2.6rem; border-radius: 50%; background: color-mix(in srgb, currentColor 10%, transparent); font-size: 1.35rem; font-weight: 600; }
+.agent-voice-room .avr-name { font-weight: 600; font-size: .92rem; }
+.agent-voice-room .avr-state { font-size: .72rem; opacity: .75; }
+.agent-voice-room .avr-caption { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; font-size: .78rem; line-height: 1.3; }
+.agent-voice-room .avr-caption:empty { display: none; }
+.agent-voice-room button.avr-open { position: absolute; inset-block-start: .25rem; inset-inline-end: .25rem; min-block-size: 36px; inline-size: 36px; padding: 0; border-color: transparent; background: transparent; }
+.agent-voice-room button.avr-open span { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+.agent-voice-room button.avr-retry { margin: 0 .4rem .4rem; min-block-size: 36px; }
+.agent-voice-room .avr-tile[data-selected='true'] { border-color: var(--accent, #6c84dd); }
+.agent-voice-room .avr-tile[data-state='held'] { border-color: var(--avr-live); background: color-mix(in srgb, var(--avr-live) 12%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--avr-live) 35%, transparent); }
+.agent-voice-room .avr-tile[data-state='held'] .avr-state { color: var(--avr-live); opacity: 1; font-weight: 700; }
+.agent-voice-room .avr-tile[data-state='speaking'] { border-color: #2f9e62; }
+.agent-voice-room .avr-tile[data-state='speaking'] .avr-avatar { animation: avr-pulse 1s ease-in-out infinite; background: color-mix(in srgb, #2f9e62 30%, transparent); }
+.agent-voice-room .avr-tile[data-state='waiting'] { border-color: #c58a12; }
+.agent-voice-room .avr-tile[data-state='failed'] .avr-state { color: var(--avr-live); opacity: 1; }
+@keyframes avr-pulse { 50% { transform: scale(1.12); } }
+@media (prefers-reduced-motion: reduce) { .agent-voice-room .avr-avatar { animation: none !important; } }
+.agent-voice-room progress { display: block; inline-size: calc(100% - 1rem); margin-inline: auto; block-size: .3rem; accent-color: var(--accent, #6c84dd); }
+.agent-voice-room .avr-empty { display: grid; justify-items: center; gap: .6rem; padding: 2rem 1rem; text-align: center; border: 1px dashed var(--avr-line); border-radius: 1rem; }
+
+/* Pending sends, prompts */
+.agent-voice-room .avr-tray { display: grid; gap: .5rem; max-block-size: 55dvh; overflow-y: auto; }
+.agent-voice-room .avr-tray:empty { display: none; }
+.agent-voice-room .avr-card { display: grid; gap: .45rem; padding: .65rem .75rem; border: 2px solid var(--avr-brand); border-radius: .8rem; background: var(--card, #8881); font-size: .85rem; }
+.agent-voice-room .avr-card ul { padding-inline-start: 1.1rem; }
+.agent-voice-room .avr-card blockquote { padding-inline-start: .6rem; border-inline-start: 3px solid var(--avr-line); }
+.agent-voice-room .avr-actions, .agent-voice-room .avr-chips { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.agent-voice-room button.avr-chip[aria-pressed='true'] { background: var(--avr-brand); border-color: transparent; color: #fff; }
+.agent-voice-room .avr-end { justify-content: flex-end; }
+
+/* Call controls stay within thumb reach */
+.agent-voice-room .avr-dock { position: sticky; inset-block-end: 0; z-index: 2; display: grid; gap: .4rem; margin-block-start: auto; padding-block: .45rem calc(.55rem + env(safe-area-inset-bottom, 0px)); background: var(--bg, var(--background, Canvas)); border-block-start: 1px solid var(--avr-line); }
+.agent-voice-room .avr-note { display: block; min-block-size: 1.25em; font-size: .8rem; text-align: center; }
+.agent-voice-room .avr-typing { display: flex; gap: .4rem; }
+.agent-voice-room .avr-controls { display: flex; flex-wrap: wrap; justify-content: center; gap: .4rem; }
+.agent-voice-room[data-call='on'] .avr-note::before { content: ''; display: inline-block; inline-size: .55rem; block-size: .55rem; margin-inline-end: .35rem; border-radius: 50%; background: var(--avr-live); }
+.agent-voice-room[data-call='muted'] button[aria-pressed='true'] { border-color: var(--avr-live); }
+
+/* Edit room */
+.agent-voice-room .avr-sheet { position: fixed; inset: 0; z-index: 50; display: grid; place-items: end center; padding: .5rem; background: #0007; }
+.agent-voice-room .avr-panel { display: flex; flex-direction: column; gap: .55rem; inline-size: min(32rem, 100%); max-block-size: min(85dvh, 100%); padding: .85rem; border: 1px solid var(--avr-line); border-radius: 1rem; background: var(--bg, var(--background, Canvas)); }
+.agent-voice-room .avr-options { overflow-y: auto; min-block-size: 6rem; flex: 1; display: grid; align-content: start; }
+.agent-voice-room .avr-option { display: flex; align-items: center; gap: .6rem; min-block-size: 44px; padding-inline: .3rem; border-block-end: 1px solid var(--avr-line); }
+.agent-voice-room .avr-option input { inline-size: 1.2rem; block-size: 1.2rem; flex: 0 0 auto; }
+@container (min-width: 40rem) { .agent-voice-room .avr-sheet { place-items: center; } }

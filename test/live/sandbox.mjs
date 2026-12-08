@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 
 const cli = join(process.env.APPDATA, 'npm', 'node_modules', 'openclaw', 'openclaw.mjs');
 
-export async function startSandbox(artifact, { port = 19911, modelDelayMs = 4000 } = {}) {
+export async function startSandbox(artifact, { port = 19911, modelDelayMs = 2500 } = {}) {
   const root = join(tmpdir(), `avr-sandbox-${port}`);
   await rm(root, { recursive: true, force: true });
   await mkdir(join(root, 'workspace'), { recursive: true });
@@ -27,6 +27,7 @@ console.log(text);
 `);
 
   const prompts = [];
+  const notes = [];
   const model = createServer((request, response) => {
     let body = '';
     request.on('data', part => { body += part; });
@@ -34,7 +35,12 @@ console.log(text);
       const input = JSON.parse(body || '{}');
       // OpenClaw can append runtime-context turns, so keep every user turn of the request.
       prompts.push(JSON.stringify((input.messages ?? []).filter(message => message.role === 'user').map(message => message.content)));
-      const reply = 'Stand-in reply: message received.';
+      // Obeys the room's note like a real model would, so the test can see whether it arrived.
+      const noted = String(prompts.at(-1)).includes('(Voice room: end your reply');
+      if (noted) notes.push(String(prompts.at(-1)));
+      const long = String(prompts.at(-1)).includes('long report');
+      const answer = long ? `## Report\n\n${'Every line of this detailed report matters a great deal to somebody. '.repeat(12)}` : 'Stand-in reply: message received.';
+      const reply = long && noted ? `${answer}\n\nSpoken: the report is ready for you.` : answer;
       setTimeout(() => {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         const send = value => response.write(`data: ${JSON.stringify(value)}\n\n`);
@@ -88,5 +94,5 @@ console.log(text);
     if (gateway.exitCode !== null || attempt > 120) { await stop(); throw new Error(`Sandbox Gateway did not start:\n${log.slice(-4000)}`); }
     await new Promise(resolve => setTimeout(resolve, 1000));
   }
-  return { url, token, root, prompts, run, stop, hear: text => writeFile(heard, text), log: () => log };
+  return { url, token, root, prompts, notes, run, stop, hear: text => writeFile(heard, text), log: () => log };
 }

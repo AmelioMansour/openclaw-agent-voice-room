@@ -1,4 +1,4 @@
-// End-to-end walkthrough of every control inside the real Control UI, on a disposable Gateway.
+// End-to-end walkthrough of the room inside the real Control UI, on a disposable Gateway.
 // Usage: node test/live/gateway.live.mjs <artifact.tgz> <speech.wav> <screenshot-dir>
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -7,11 +7,16 @@ import { chromium, devices } from 'playwright';
 import { startSandbox } from './sandbox.mjs';
 
 const [artifact, wav, shots] = process.argv.slice(2).map(path => resolve(path));
-const speech = (await readFile(wav)).toString('base64');
+const clip = (await readFile(wav)).toString('base64');
 const box = await startSandbox(artifact);
 const results = [];
 const browser = await chromium.launch({ channel: 'chromium', args: ['--autoplay-policy=no-user-gesture-required'] });
 const roomUrl = `${box.url}plugin?plugin=agent-voice-room&id=agent-voice-room`;
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const until = async (check, what, ms = 30_000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(200)) if (await check()) return;
+  throw new Error(`timed out waiting for ${what}`);
+};
 
 async function walk(label, options) {
   const context = await browser.newContext(options);
@@ -19,55 +24,71 @@ async function walk(label, options) {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.setDefaultTimeout(20_000);
-  // The microphone is a WebAudio stream; window.__silent switches to a silent one.
-  // The clip is passed inline: the app's service worker would bypass a routed URL.
-  await page.addInitScript(clip => {
+  // The microphone is a WebAudio stream; window.__speak() plays the clip into it.
+  // Speech output is recorded so the test can prove agents never talk over each other.
+  await page.addInitScript(data => {
+    const mics = [];
+    window.__tracks = [];
+    window.__spoken = [];
     navigator.mediaDevices.getUserMedia = async () => {
       const audio = new AudioContext();
-      const microphone = audio.createMediaStreamDestination();
-      const source = audio.createBufferSource();
-      source.buffer = await audio.decodeAudioData(Uint8Array.from(atob(clip), char => char.charCodeAt(0)).buffer);
-      const level = audio.createGain();
-      level.gain.value = window.__silent ? 0 : 1;
-      source.connect(level).connect(microphone);
+      const output = audio.createMediaStreamDestination();
       await audio.resume();
-      source.start();
-      return microphone.stream;
+      mics.push({ audio, output });
+      window.__tracks.push(...output.stream.getTracks());
+      return output.stream;
     };
-  }, speech);
+    window.__speak = async () => {
+      for (const { audio, output } of mics) {
+        if (output.stream.getTracks()[0].readyState !== 'live') continue;
+        const source = audio.createBufferSource();
+        source.buffer = await audio.decodeAudioData(Uint8Array.from(atob(data), char => char.charCodeAt(0)).buffer);
+        source.connect(output);
+        source.start();
+        source.stop(audio.currentTime + 5);
+      }
+    };
+    let timer;
+    Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: {
+      getVoices: () => [],
+      speak(line) {
+        if (!line.text.trim()) return;
+        const entry = { text: line.text, start: Date.now() };
+        window.__spoken.push(entry);
+        timer = setTimeout(() => { entry.end = Date.now(); line.onend?.(); }, 1500);
+      },
+      cancel() { clearTimeout(timer); const entry = window.__spoken.at(-1); if (entry && !entry.end) entry.end = Date.now(); },
+    } });
+    window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; } };
+  }, clip);
+
   const room = page.locator('.agent-voice-room');
-  const form = room.locator('form');
-  const draft = form.locator('textarea');
-  const recipient = form.locator('select');
-  const note = form.locator('output');
-  const nameMic = form.locator('.avr-mic');
-  const card = name => room.locator('article').filter({ has: page.locator('h3', { hasText: name }) });
+  const tile = id => room.locator(`.avr-tile[data-agent="${id}"]`);
+  const face = id => tile(id).locator('.avr-face');
+  const note = room.locator('.avr-note');
+  const control = name => room.locator('.avr-controls').getByRole('button', { name, exact: true });
   const shot = name => page.screenshot({ path: join(shots, `${label}-${name}.png`) });
-  const until = (locator, pattern) => page.waitForFunction(([el, source]) => new RegExp(source).test(el?.value || el?.textContent || ''), [locator, pattern.source], { timeout: 30_000 });
-  const expectText = async (locator, pattern) => { await until(await locator.elementHandle(), pattern); };
-  // The host restores an open chat dock after a reload; close it so the room is reachable.
   const closeDock = async () => {
-    await page.waitForTimeout(1500);
+    await sleep(1200);
     const close = page.locator('button[aria-label^="Close" i]:visible, button[title^="Close" i]:visible').last();
     if (await close.count()) await close.click().catch(() => {});
   };
-  const openRoom = async () => { await page.goto(roomUrl); await card('Operations').waitFor({ state: 'attached' }); await closeDock(); };
-  const hold = async (control, ms = 2500) => {
-    await control.scrollIntoViewIfNeeded();
-    const area = await control.boundingBox();
-    await page.mouse.move(area.x + area.width / 2, area.y + area.height / 2);
+  const openRoom = async () => { await page.goto(roomUrl); await room.waitFor({ state: 'attached' }); await closeDock(); };
+  // Prompts the stand-in model received, ignoring summary requests.
+  const turns = before => box.prompts.slice(before);
+  const talk = async () => { await sleep(1800); await page.evaluate(() => window.__speak()); };
+  const holdTile = async (id, during) => {
+    await face(id).scrollIntoViewIfNeeded();
+    const area = await face(id).boundingBox();
+    await page.mouse.move(area.x + area.width / 2, area.y + 30);
     await page.mouse.down();
-    await page.waitForSelector('.avr-mic[data-phase=recording]');
-    await page.waitForTimeout(ms);
+    await until(async () => await tile(id).getAttribute('data-state') === 'held', 'held tile');
+    await sleep(500);
+    await page.evaluate(() => window.__speak());
+    await during?.();
+    await sleep(4500);
     await page.mouse.up();
   };
-  const toggle = async control => {
-    await control.click({ delay: 50 });
-    await page.waitForSelector('.avr-mic[data-phase=recording]');
-    await page.waitForTimeout(2000);
-    await control.click({ delay: 50 });
-  };
-  const idle = () => page.waitForFunction(() => !document.querySelector('.agent-voice-room .avr-mic:not([data-phase=idle])'));
   const step = async (name, action) => {
     try { await action(); results.push(`PASS ${label}: ${name}`); }
     catch (error) {
@@ -78,186 +99,215 @@ async function walk(label, options) {
   };
 
   await page.goto(`${box.url}#token=${box.token}`);
-  await page.waitForTimeout(6000);
+  await sleep(6000);
 
-  await step('page opens and lists the agents', async () => {
+  await step('a new room starts empty', async () => {
     await openRoom();
-    assert.equal(await room.locator('article').count(), 3);
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    assert.ok(overflow <= 0, `horizontal overflow ${overflow}`);
-    await shot('01-room');
+    await room.locator('.avr-empty').waitFor();
+    await shot('01-empty');
   });
-  await step('Message button selects the agent and focuses the draft', async () => {
-    await card('Operations').getByRole('button', { name: 'Message Operations' }).click();
-    assert.equal(await recipient.inputValue(), 'ops');
-    assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'TEXTAREA');
+  await step('Edit room searches, selects all, and removes agents', async () => {
+    await room.getByRole('button', { name: 'Add agents' }).click();
+    await room.getByRole('searchbox', { name: 'Search agents' }).fill('res');
+    await room.getByRole('button', { name: 'Select all' }).click();
+    await room.locator('.avr-sheet').getByText('1 in the room').waitFor();
+    await room.getByRole('searchbox', { name: 'Search agents' }).fill('');
+    await room.getByRole('button', { name: 'Select all' }).click();
+    await shot('02-edit');
+    await room.getByRole('button', { name: 'Done' }).click();
+    assert.equal(await room.locator('.avr-tile').count(), 3);
+    await room.getByRole('button', { name: 'Edit room' }).click();
+    await room.locator('.avr-option', { hasText: 'DeskBuddy' }).locator('input').click();
+    await room.getByRole('button', { name: 'Done' }).click();
+    assert.equal(await room.locator('.avr-tile').count(), 2);
+    await room.getByRole('button', { name: 'Edit room' }).click();
+    await room.locator('.avr-option', { hasText: 'DeskBuddy' }).locator('input').click();
+    await room.getByRole('button', { name: 'Done' }).click();
+    assert.equal(await room.locator('.avr-tile').count(), 3);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await shot('03-room');
   });
-  await step('typed send reaches the agent, shows progress, and the reply opens in chat', async () => {
+  await step('joined call: one sentence gives two agents different jobs after the undo window', async () => {
     const before = box.prompts.length;
-    await draft.fill(`typed hello from ${label}`);
-    await form.getByRole('button', { name: 'Send message' }).click();
-    await expectText(note, /Message accepted|Tap Open chat|could not/);
-    assert.match(await note.textContent(), label === 'phone' ? /Tap Open chat/ : /Message accepted/);
-    await card('Operations').locator('progress').waitFor({ state: 'attached' });
-    await page.waitForFunction(() => [...document.querySelectorAll('.agent-voice-room article progress')].some(bar => !bar.hidden), undefined, { timeout: 15_000 });
-    await shot('02-running');
-    if (label === 'phone') {
-      assert.equal(await draft.isVisible(), true, 'room stays visible after sending on a phone');
-      await form.getByRole('button', { name: 'Open chat' }).click();
-    }
-    await page.getByText('Stand-in reply: message received.').first().waitFor({ timeout: 45_000 });
-    await shot('03-reply');
-    assert.ok(box.prompts.slice(before).some(prompt => prompt.includes(`typed hello from ${label}`)));
+    await box.hear('Operations, check the numbers. Research, read the docs.');
+    await control('Join call').click();
+    await until(async () => (await note.textContent()).startsWith('Listening'), 'listening');
+    await talk();
+    await room.locator('.avr-pending').waitFor({ timeout: 30_000 });
+    assert.equal(turns(before).length, 0, 'nothing sent during the countdown');
+    await shot('04-countdown');
+    assert.equal(await room.getByRole('button', { name: 'Undo' }).evaluate(el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }), true, 'Undo is hidden');
+    await until(() => turns(before).length >= 2, 'two agent turns');
+    const sent = turns(before).join('\n');
+    assert.match(sent, /check the numbers/);
+    assert.match(sent, /read the docs/);
+    assert.ok(turns(before).every(prompt => !(prompt.includes('check the numbers') && prompt.includes('read the docs'))), 'each got only its part');
   });
-  await step('status settles after the reply', async () => {
-    await openRoom();
-    await expectText(card('Operations').locator('article > div output, .avr-agent-heading output'), /^(Done|Session ready)$/);
-    assert.equal(await card('Operations').locator('progress').isVisible(), false);
+  await step('both reply, and they speak one at a time', async () => {
+    await until(async () => await page.evaluate(() => window.__spoken.filter(line => line.end).length >= 2), 'two spoken replies', 60_000);
+    const spoken = await page.evaluate(() => window.__spoken);
+    for (let i = 1; i < spoken.length; i++) assert.ok(spoken[i].start >= spoken[i - 1].end, 'agents overlapped');
+    assert.match(spoken.map(line => line.text).join('\n'), /Operations\. /);
+    await until(async () => await tile('ops').getAttribute('data-state') === 'replied', 'replied tile');
+    await shot('05-replied');
   });
-  await step('hold, release, review: spoken name picks DeskBuddy', async () => {
-    await box.hear('Hey Desk Buddy, check the weekly numbers.');
-    await draft.fill('');
-    await hold(nameMic);
-    await expectText(draft, /weekly numbers/);
-    assert.equal(await recipient.inputValue(), 'deskbuddy');
-    assert.equal(await draft.inputValue(), 'check the weekly numbers.');
-    await shot('04-review');
-  });
-  await step('sending the reviewed transcript delivers exactly that text', async () => {
+  await step('Undo stops a message', async () => {
     const before = box.prompts.length;
-    await form.getByRole('button', { name: 'Send message' }).click();
-    await expectText(note, /Message accepted|Tap Open chat/);
-    await page.waitForTimeout(6000);
-    assert.ok(box.prompts.slice(before).some(prompt => prompt.includes('check the weekly numbers.')));
+    await box.hear('Operations, delete everything.');
+    await talk();
+    await room.locator('.avr-pending').waitFor({ timeout: 30_000 });
+    await room.getByRole('button', { name: 'Undo' }).click();
+    await sleep(5000);
+    assert.equal(turns(before).length, 0);
   });
-  await step('tap to start and tap to stop on an agent card', async () => {
+  await step('no name: asks who, and Select all sends to the whole room', async () => {
+    const before = box.prompts.length;
+    await box.hear('give me a quick status update');
+    await talk();
+    await room.locator('.avr-chooser').waitFor({ timeout: 30_000 });
+    await shot('06-chooser');
+    await room.locator('.avr-chooser').getByRole('button', { name: 'Select all' }).click();
+    await room.locator('.avr-chooser').getByRole('button', { name: 'Send' }).click();
+    await until(() => turns(before).length >= 3, 'three turns');
+  });
+  await step('a selected tile receives unnamed speech', async () => {
     await openRoom();
-    await box.hear('a note for research');
-    await draft.fill('');
-    await toggle(card('Research').locator('.avr-mic'));
-    await expectText(draft, /a note for research/);
-    assert.equal(await recipient.inputValue(), 'research');
+    const before = box.prompts.length;
+    await box.hear('add that to the weekly summary');
+    await face('research').click();
+    assert.equal(await tile('research').getAttribute('data-selected'), 'true');
+    await control('Join call').click();
+    await talk();
+    await room.locator('.avr-pending').waitFor({ timeout: 30_000 });
+    await room.getByRole('button', { name: 'Send now' }).click();
+    await until(() => turns(before).length >= 1, 'turn');
+    await sleep(3000);
+    assert.equal(turns(before).length, 1);
   });
-  await step('keyboard starts and stops recording', async () => {
-    await box.hear('typed by keyboard');
-    await draft.fill('');
-    await nameMic.focus();
-    await page.keyboard.press('Enter');
-    await page.waitForSelector('.avr-mic[data-phase=recording]');
-    await page.waitForTimeout(1500);
-    await page.keyboard.press('Enter');
-    await expectText(draft, /typed by keyboard/);
+  await step('Mute stops listening and Leave releases the microphone', async () => {
+    await openRoom();
+    const before = box.prompts.length;
+    await box.hear('Operations, this must not send');
+    await control('Join call').click();
+    await until(async () => (await note.textContent()).startsWith('Listening'), 'listening');
+    await control('Mute').click();
+    await talk();
+    await sleep(8000);
+    assert.equal(await room.locator('.avr-pending').count(), 0);
+    assert.equal(turns(before).length, 0);
+    await control('Unmute').click();
+    await control('Leave').click();
+    assert.ok(await page.evaluate(() => window.__tracks.every(track => track.readyState === 'ended')));
   });
-  await step('provider failure shows the error and Retry recovers', async () => {
+  await step('holding a tile turns it red and releasing sends to only that agent', async () => {
+    await openRoom();
+    const before = box.prompts.length;
+    await box.hear('held message for desk buddy only');
+    await holdTile('deskbuddy', async () => {
+      assert.equal(await tile('deskbuddy').evaluate(el => getComputedStyle(el).borderTopColor), 'rgb(214, 47, 69)');
+      await shot('07-held');
+    });
+    await until(() => turns(before).length >= 1, 'turn');
+    await sleep(3000);
+    assert.equal(turns(before).length, 1);
+    assert.match(turns(before)[0], /held message/);
+    assert.equal(await room.locator('.avr-pending').count(), 0);
+  });
+  await step('holding a tile during a call also sends on release', async () => {
+    await openRoom();
+    const before = box.prompts.length;
+    await box.hear('held while in the call');
+    await control('Join call').click();
+    await until(async () => (await note.textContent()).startsWith('Listening'), 'listening');
+    await holdTile('ops');
+    await until(() => turns(before).length >= 1, 'turn');
+    await sleep(3000);
+    assert.equal(turns(before).length, 1);
+    await control('Leave').click();
+  });
+  await step('a long reply is spoken as the agent’s own short line, with the full text in Chat', async () => {
+    await openRoom();
+    const noted = box.notes.length;
+    await control('Type').click();
+    await room.getByRole('textbox', { name: 'Type to the room' }).fill('Operations, give me the long report');
+    await room.locator('.avr-typing').getByRole('button', { name: 'Send' }).click();
+    await until(async () => await page.evaluate(() => window.__spoken.some(line => line.text.includes('the report is ready for you'))), 'spoken line', 60_000);
+    assert.ok(box.notes.length > noted, 'the agent was asked for a spoken line');
+    assert.ok(await page.evaluate(() => window.__spoken.every(line => line.text.length < 300)));
+    await until(async () => (await tile('ops').locator('.avr-caption').textContent()).includes('the report is ready'), 'caption');
+    await tile('ops').getByRole('button', { name: 'Open chat with Operations' }).click();
+    await page.getByText('Every line of this detailed report', { exact: false }).first().waitFor();
+    await shot('08-chat');
+  });
+  await step('turning voice off keeps replies silent', async () => {
+    await openRoom();
+    await control('Voice on').click();
+    const before = box.prompts.length;
+    await control('Type').click();
+    await room.getByRole('textbox', { name: 'Type to the room' }).fill('Research, quiet reply please');
+    await room.locator('.avr-typing').getByRole('button', { name: 'Send' }).click();
+    await until(async () => await tile('research').getAttribute('data-state') === 'replied', 'reply', 60_000);
+    assert.equal(await page.evaluate(() => window.__spoken.length), 0);
+    assert.ok(turns(before).length >= 1);
+    // History still holds earlier turns, so look only at what follows this message.
+    const sent = turns(before).find(prompt => prompt.includes('quiet reply please'));
+    assert.doesNotMatch(sent.slice(sent.lastIndexOf('quiet reply please'), sent.lastIndexOf('quiet reply please') + 60), /Voice room/);
+    await control('Voice off').click();
+  });
+  await step('a transcription failure offers Retry and recovers', async () => {
+    await openRoom();
+    const before = box.prompts.length;
     await box.hear('FAIL');
-    await draft.fill('');
-    await hold(nameMic);
-    await expectText(note, /Transcription failed/);
-    assert.doesNotMatch(await note.textContent(), /node\.exe|stt\.mjs|[A-Z]:\\/, 'internal paths shown to the user');
-    await shot('05-failed');
-    await box.hear('second attempt worked');
-    await form.getByRole('button', { name: 'Retry transcription' }).click();
-    await expectText(draft, /second attempt worked/);
-  });
-  await step('mic buttons stay readable after being pressed', async () => {
-    const { background, resting } = await nameMic.evaluate(el => ({ background: getComputedStyle(el).backgroundColor, resting: getComputedStyle(el.closest('form').querySelector('select')).backgroundColor }));
-    if (label === 'phone') assert.equal(background, resting, 'sticky hover on touch');
-  });
-  await step('Cancel discards the recording', async () => {
-    await box.hear('should never appear');
-    await draft.fill('');
-    await nameMic.click({ delay: 50 });
-    await page.waitForSelector('.avr-mic[data-phase=recording]');
-    await form.getByRole('button', { name: 'Cancel' }).click();
-    await idle();
-    await page.waitForTimeout(1500);
-    assert.equal(await draft.inputValue(), '');
-    assert.equal(await form.getByRole('button', { name: 'Retry transcription' }).isVisible(), false);
-  });
-  await step('a silent recording is reported and not transcribed', async () => {
-    await box.hear('should never appear');
-    await page.evaluate(() => { window.__silent = true; });
-    await hold(nameMic, 1500);
-    await expectText(note, /No sound was picked up/);
-    assert.equal(await draft.inputValue(), '');
-    await page.evaluate(() => { window.__silent = false; });
-  });
-  if (label === 'desktop') await step('a 45 second recording uploads in pieces and transcribes', async () => {
-    await box.hear('long recording received');
-    await draft.fill('');
-    await hold(nameMic, 45_000);
-    await expectText(draft, /long recording received/);
+    await holdTile('ops');
+    await room.locator('.avr-tray .avr-card').waitFor({ timeout: 30_000 });
+    assert.doesNotMatch(await note.textContent(), /node\.exe|stt\.mjs|[A-Z]:\\/);
+    await box.hear('recovered after retry');
+    await room.locator('.avr-tray').getByRole('button', { name: 'Retry' }).click();
+    await until(() => turns(before).some(prompt => prompt.includes('recovered after retry')), 'retried turn');
   });
   if (label === 'phone') {
     const finger = await context.newCDPSession(page);
-    await step('a real finger press-and-hold records and releases to review', async () => {
+    await step('a real finger hold sends, and a swipe across a tile only scrolls', async () => {
       await openRoom();
-      await box.hear('held with a finger');
-      await draft.fill('');
-      await nameMic.scrollIntoViewIfNeeded();
-      const area = await nameMic.boundingBox();
-      const point = { x: area.x + area.width / 2, y: area.y + area.height / 2 };
-      await finger.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
-      await page.waitForSelector('.avr-mic[data-phase=recording]');
-      await page.waitForTimeout(2500);
+      const before = box.prompts.length;
+      await box.hear('sent with a real finger');
+      await face('ops').scrollIntoViewIfNeeded();
+      let area = await face('ops').boundingBox();
+      await finger.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: area.x + area.width / 2, y: area.y + 30 }] });
+      await until(async () => await tile('ops').getAttribute('data-state') === 'held', 'held');
+      await sleep(500);
+      await page.evaluate(() => window.__speak());
+      await sleep(4500);
       await finger.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-      await expectText(draft, /held with a finger/);
-    });
-    await step('swiping across a microphone scrolls the page without recording', async () => {
-      await openRoom();
-      const mic = card('Operations').locator('.avr-mic');
-      await mic.scrollIntoViewIfNeeded();
+      await until(() => turns(before).some(prompt => prompt.includes('sent with a real finger')), 'turn');
+      const after = box.prompts.length;
+      await page.setViewportSize({ width: 390, height: 420 });
       await page.evaluate(() => { document.querySelector('main.content').scrollTop = 0; });
-      const area = await mic.boundingBox();
-      const x = area.x + 10;
-      const y = area.y + area.height / 2;
+      area = await face('ops').boundingBox();
+      const x = area.x + area.width / 2;
+      const y = area.y + 40;
       await finger.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
       for (let move = 1; move <= 12; move++) {
-        await finger.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - move * 18 }] });
-        await page.waitForTimeout(16);
+        await finger.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - move * 14 }] });
+        await sleep(16);
       }
       await finger.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-      await page.waitForTimeout(1500);
+      await sleep(2000);
       assert.ok(await page.evaluate(() => document.querySelector('main.content').scrollTop > 20), 'page did not scroll');
-      assert.equal(await page.locator('.agent-voice-room .avr-mic:not([data-phase=idle])').count(), 0, 'a recording was left running');
+      assert.equal(await room.locator('.avr-tile[data-state=held]').count(), 0);
+      assert.equal(await tile('ops').getAttribute('data-selected'), 'false');
+      assert.equal(turns(after).length, 0);
+      await page.setViewportSize(options.viewport);
     });
   }
-  await step('Session details expands; Open chat opens the conversation', async () => {
+  await step('the room and its sessions survive a reload; a deleted session is replaced', async () => {
     await openRoom();
-    await card('Operations').locator('summary').click();
-    await card('Operations').getByRole('button', { name: 'Open chat' }).click();
-    await page.getByText('Stand-in reply: message received.').first().waitFor();
-    await shot('06-open-chat');
-  });
-  await step('the form Open chat button works for the selected agent', async () => {
-    await openRoom();
-    await recipient.selectOption('ops');
-    await form.getByRole('button', { name: 'Open chat' }).click();
-    await page.getByText('Stand-in reply: message received.').first().waitFor();
-  });
-  await step('Full session navigates away; the draft and sessions survive coming back', async () => {
-    await openRoom();
-    await recipient.selectOption('research');
-    await draft.fill('unsent draft to keep');
-    const disclosure = card('Operations').locator('details');
-    if (!(await disclosure.getAttribute('open') === '')) await disclosure.locator('summary').click();
-    await disclosure.getByRole('button', { name: 'Full session' }).click();
-    await page.waitForURL(url => url.pathname.startsWith('/chat'));
-    await openRoom();
-    assert.equal(await draft.inputValue(), 'unsent draft to keep');
-    assert.equal(await recipient.inputValue(), 'research');
-    assert.notEqual(await card('Operations').locator('.avr-agent-heading output').textContent(), 'No room session');
-  });
-  await step('Refresh reloads agents and status', async () => {
-    await room.getByRole('button', { name: 'Refresh agents' }).click();
-    await expectText(note, /refreshed/);
-  });
-  await step('a deleted session is forgotten instead of reused', async () => {
+    assert.equal(await room.locator('.avr-tile').count(), 3);
     const key = await page.evaluate(() => JSON.parse(localStorage.getItem('agent-voice-room:sessions')).deskbuddy);
     assert.ok(key);
     await box.run(['gateway', 'call', 'sessions.delete', '--url', box.url.replace('http', 'ws'), '--token', box.token, '--params', JSON.stringify({ key })]);
     await openRoom();
-    await expectText(card('DeskBuddy').locator('.avr-agent-heading output'), /No room session/);
+    await until(async () => !(await page.evaluate(() => JSON.parse(localStorage.getItem('agent-voice-room:sessions')).deskbuddy)), 'forgotten');
   });
   await step('no page errors', async () => { assert.deepEqual(errors, []); });
   await context.close();
@@ -270,5 +320,7 @@ try {
   await browser.close();
   await box.stop();
   console.log(results.join('\n'));
+  const warnings = box.log().split('\n').filter(line => /agent-voice-room:/.test(line)).slice(0, 5);
+  if (warnings.length) console.log(warnings.join('\n').slice(0, 1500));
 }
 if (results.some(line => line.startsWith('FAIL'))) process.exitCode = 1;

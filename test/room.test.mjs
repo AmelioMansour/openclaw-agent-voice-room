@@ -2,240 +2,273 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { JSDOM } from 'jsdom';
-import { resolveName } from '../dist/routing.js';
-import { createUploads } from '../dist/uploads.js';
 
-const agents = [{ id: 'ops', name: 'Operations', identity: { name: 'Alex' } }, { id: 'research', name: 'Alex Research' }];
+const agents = [{ id: 'ads', name: 'Furniture Ads' }, { id: 'site', name: 'Furniture Site' }, { id: 'store', name: 'Furniture Store' }];
 const { controlUi } = JSON.parse(await readFile(new URL('../openclaw.plugin.json', import.meta.url), 'utf8'));
 const { default: plugin } = await import(new URL(`../${controlUi.entry}`, import.meta.url));
-const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const flush = () => sleep(30);
+const until = async (check, ms = 8000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (check()) return; assert.fail(`timed out: ${check}`); };
 
-test('exact prefix, longest alias, collisions, and word boundaries', () => {
-  assert.deepEqual(resolveName('Hey Alex Research, check it', agents), { agentId: 'research', text: 'check it' });
-  assert.deepEqual(resolveName('operations: status?', agents), { agentId: 'ops', text: 'status?' });
-  assert.equal(resolveName('Alexandra, check it', agents).reason, 'unknown');
-  assert.equal(resolveName('Ask Alex', agents).reason, 'unknown');
-  assert.equal(resolveName('Alex, check it', [...agents, { id: 'another', name: 'Alex' }]).reason, 'ambiguous');
-});
-
-test('speech spacing, greetings, and punctuation still find the intended agent', () => {
-  const named = [{ id: 'discord-deskbuddy', name: 'DeskBuddy' }, { id: 'openclaw-knowledge', name: 'openclaw-knowledge' }, { id: 'fitness', name: 'MyFitnessPal' }, { id: 'store', name: 'Furniture Store' }, { id: 'site', name: 'Furniture Site' }];
-  assert.deepEqual(resolveName('Hey, Desk Buddy, status?', named), { agentId: 'discord-deskbuddy', text: 'status?' });
-  assert.deepEqual(resolveName('Hi Open Claw Knowledge. Explain routing', named), { agentId: 'openclaw-knowledge', text: 'Explain routing' });
-  assert.deepEqual(resolveName('my fitness pal log lunch', named), { agentId: 'fitness', text: 'log lunch' });
-  assert.deepEqual(resolveName('Okay Furniture Site - update', named), { agentId: 'site', text: 'update' });
-  assert.equal(resolveName('Furniture, update', named).reason, 'unknown');
-  assert.equal(resolveName('Desk Buddys are great', named).reason, 'unknown');
-});
-
-test('chunked uploads reassemble in order, reject mismatches, and expire', async () => {
-  let time = 0, heard;
-  const receive = createUploads(async audio => { heard = audio.toString(); return 'ok'; }, () => time);
-  const data = Buffer.from('hello voice').toString('base64');
-  const part = (index, uploadId = 'upload-01') => ({ uploadId, index, total: 2, mime: 'audio/mp4', data: index ? data.slice(8) : data.slice(0, 8) });
-  assert.deepEqual(await receive(part(0)), { done: false, text: '' });
-  assert.deepEqual(await receive(part(1)), { done: true, text: 'ok' });
-  assert.equal(heard, 'hello voice');
-  await receive(part(0, 'upload-02'));
-  await assert.rejects(receive({ ...part(1, 'upload-02'), total: 3 }), /inconsistent/);
-  for (let i = 0; i < 8; i++) await receive(part(0, `pending-${i}`));
-  await assert.rejects(receive(part(0, 'overflow')), /Too many/);
-  time = 200_000;
-  assert.equal((await receive(part(0, 'overflow'))).done, false);
-});
-
-async function fixture(t, { speech = true, failFirst = false, heard = [], deny = false, stored, gone = [], narrow = false, dockFails = false } = {}) {
+async function fixture(t, { members = ['ads', 'site', 'store'], heard = [], replies = {}, failSend = 0, stored, gone = [], deny = false, voices = true } = {}) {
   const dom = new JSDOM('<main></main>', { url: 'http://127.0.0.1/', pretendToBeVisual: true });
   const ctrl = new AbortController();
-  globalThis.window = dom.window;
-  globalThis.document = dom.window.document;
+  const use = () => { globalThis.window = dom.window; globalThis.document = dom.window.document; };
+  use();
+  window.localStorage.setItem('agent-voice-room:members', JSON.stringify(members));
   if (stored) window.localStorage.setItem('agent-voice-room:sessions', JSON.stringify(stored));
-  window.matchMedia = () => ({ matches: narrow });
-  const calls = [], opened = [], created = [], recorders = [], uploads = [], tracks = [];
-  let page, observer, permit, notify;
-  const media = speech ? { getUserMedia: async () => {
+  const log = { sends: [], created: [], opened: [], uploads: [], spoken: [], tracks: [], recorders: [], processors: [] };
+  const history = new Map();
+  let stamp = 1;
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language: 'en-US', mediaDevices: { getUserMedia: async () => {
     if (deny) throw Object.assign(new Error('no'), { name: 'NotAllowedError' });
-    if (permit) await permit.promise;
     const track = { stopped: false, stop() { this.stopped = true; } };
-    tracks.push(track);
+    log.tracks.push(track);
     return { getTracks: () => [track] };
-  } } : undefined;
-  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language: 'en-US', mediaDevices: media } });
-  if (speech) window.MediaRecorder = class {
+  } } } });
+  window.MediaRecorder = class {
     static isTypeSupported(type) { return type === 'audio/mp4'; }
-    constructor() { this.state = 'inactive'; this.mimeType = 'audio/mp4'; recorders.push(this); }
+    constructor() { this.state = 'inactive'; this.mimeType = 'audio/mp4'; log.recorders.push(this); }
     start() { this.state = 'recording'; }
     stop() { this.state = 'inactive'; this.ondataavailable?.({ data: new Blob([new Uint8Array(100_000)], { type: 'audio/mp4' }) }); this.onstop?.(); }
   };
+  // The call microphone; the jsdom recorder blob cannot be decoded, so it uploads as recorded.
+  globalThis.AudioContext = class {
+    sampleRate = 16000;
+    destination = {};
+    async resume() {}
+    async close() {}
+    async decodeAudioData() { throw new Error('jsdom'); }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createScriptProcessor() { const processor = { connect() {}, disconnect() {} }; log.processors.push(processor); return processor; }
+  };
+  if (voices) {
+    window.speechSynthesis = { getVoices: () => [], speak: line => { if (line.text.trim()) log.spoken.push(line); }, cancel() { log.cancels = (log.cancels ?? 0) + 1; } };
+    window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; } };
+  }
+  let page, notify, failures = failSend;
   const host = {
-    pluginId: 'agent-voice-room', signal: ctrl.signal, connection: { connected: true }, onEvent: () => () => {},
-    locale: 'en-US', redact: text => text,
+    pluginId: 'agent-voice-room', signal: ctrl.signal, connection: { connected: true }, onEvent: () => () => {}, redact: text => text,
     agents: { rows: agents, refresh: async () => {} },
-    sessions: { create: async (input) => { created.push(input); return `agent:${input.agentId}:test`; }, observe: (_, callback) => { observer = callback; return { dispose() {}, refresh: async () => {} }; }, open: () => {} },
+    sessions: { create: async input => { log.created.push(input); return `agent:${input.agentId}:room`; }, observe: () => ({ dispose() {}, refresh: async () => {} }), open: () => {} },
     request: async (method, args) => {
-      if (method === 'plugins.sessionAction') {
-        const input = args.payload;
-        uploads.push(input);
-        if (input.index + 1 < input.total) return { ok: true, result: { done: false, text: '' } };
-        const next = heard.shift();
-        if (next instanceof Error) return { ok: false, error: next.message };
-        return { ok: true, result: { done: true, text: next ?? '' } };
-      }
       if (method === 'sessions.describe') return { session: gone.includes(args.key) ? null : { key: args.key } };
-      calls.push([method, args]);
-      if (failFirst && calls.length === 1) throw new Error('Disconnected');
+      if (method === 'chat.history') return { messages: history.get(args.sessionKey) ?? [], sessionInfo: { hasActiveRun: false } };
+      if (method === 'chat.send') {
+        log.sends.push({ ...args, said: args.message.split('\n\n(Voice room:')[0] });
+        if (failures-- > 0) throw new Error('Disconnected');
+        const id = args.sessionKey.split(':')[1];
+        const messages = history.get(args.sessionKey) ?? [];
+        messages.push({ role: 'user', timestamp: ++stamp, content: args.message });
+        if (replies[id]) messages.push({ role: 'assistant', timestamp: ++stamp, content: replies[id] });
+        history.set(args.sessionKey, messages);
+        return {};
+      }
+      const input = args.payload;
+      log.uploads.push(input);
+      if (input.index + 1 < input.total) return { ok: true, result: { done: false, text: '' } };
+      const next = heard.shift();
+      if (next instanceof Error) return { ok: false, error: next.message };
+      return { ok: true, result: { done: true, text: next ?? '' } };
     },
     subscribe: listener => { notify = listener; return () => {}; },
-    dock: { openSession: input => { if (dockFails) throw new Error('no dock'); opened.push(input); } },
-    ui: { registerPage: (input) => { page = input; return () => {}; }, registerNavigation: () => () => {} },
+    dock: { openSession: input => log.opened.push(input) },
+    ui: { registerPage: input => { page = input; return () => {}; }, registerNavigation: () => () => {} },
   };
   const disable = plugin.activate(host);
   page.mount(document.querySelector('main'), { host, signal: ctrl.signal });
-  t.after(() => { globalThis.window = dom.window; globalThis.document = dom.window.document; ctrl.abort(); disable(); dom.window.close(); delete globalThis.window; delete globalThis.document; });
-  const get = (selector) => document.querySelector(selector);
-  const submit = async () => { get('form').dispatchEvent(new window.Event('submit', { cancelable: true })); await flush(); };
-  const pointer = async (control, type) => { control.dispatchEvent(Object.assign(new window.Event(type, { cancelable: true }), { isPrimary: true, button: 0, pointerId: 1 })); await flush(); };
-  const tap = async control => { await pointer(control, 'pointerdown'); await pointer(control, 'pointerup'); };
-  const button = text => [...document.querySelectorAll('button')].find(el => el.textContent === text);
-  const holdPermission = () => { let resolve; const promise = new Promise(done => { resolve = done; }); permit = { promise }; return resolve; };
-  return { ctrl, host, calls, created, opened, recorders, uploads, tracks, get, submit, pointer, tap, button, holdPermission, notify: () => notify(), observe: value => observer(value) };
+  await flush();
+  t.after(() => { use(); ctrl.abort(); disable(); dom.window.close(); });
+  const get = selector => document.querySelector(selector);
+  const tile = id => get(`.avr-tile[data-agent="${id}"]`);
+  const face = id => tile(id).querySelector('.avr-face');
+  const button = (text, scope = document) => [...scope.querySelectorAll('button')].find(el => el.textContent === text && !el.hidden);
+  const pointer = (el, type, extra = {}) => el.dispatchEvent(Object.assign(new window.Event(type, { cancelable: true }), { isPrimary: true, button: 0, pointerId: 1, clientX: 0, clientY: 0, ...extra }));
+  const tap = async el => { pointer(el, 'pointerdown'); pointer(el, 'pointerup'); await flush(); };
+  const hold = async (id, ms = 900) => { pointer(face(id), 'pointerdown'); await sleep(ms); pointer(face(id), 'pointerup'); await flush(); };
+  const type = async text => { get('.avr-typing input').value = text; get('.avr-typing').dispatchEvent(new window.Event('submit', { cancelable: true })); await flush(); };
+  const frames = (level, count) => { for (let i = 0; i < count; i++) log.processors.at(-1).onaudioprocess?.({ inputBuffer: { getChannelData: () => Float32Array.from({ length: 1365 }, (_, n) => (n % 2 ? level : -level)) } }); };
+  const utter = async () => { frames(0.2, 12); frames(0.001, 20); await flush(); };
+  const join = async () => { button('Join call').click(); await flush(); };
+  const note = () => get('.avr-note').textContent;
+  return { ctrl, host, log, get, tile, face, button, pointer, tap, hold, type, frames, utter, join, note, use, notify: () => notify() };
 }
 
-test('holding and releasing uploads the recording and shows it for review without sending', async t => {
-  const f = await fixture(t, { heard: ['Hey Alex Research, draft a summary'] });
-  const mic = f.get('.avr-mic');
-  const real = Date.now;
-  t.after(() => { Date.now = real; });
-  await f.pointer(mic, 'pointerdown');
-  assert.match(mic.textContent, /^Stop/);
-  Date.now = () => real() + 1500;
-  await f.pointer(mic, 'pointerup');
-  assert.ok(f.uploads.length > 1, 'large audio is chunked');
-  assert.ok(f.uploads.every(chunk => chunk.data.length <= 60_000 && chunk.mime === 'audio/mp4'));
-  assert.equal(f.get('select').value, 'research');
-  assert.equal(f.get('textarea').value, 'draft a summary');
-  assert.equal(f.calls.length, 0);
-  assert.equal(f.tracks[0].stopped, true);
-  await f.submit();
-  assert.equal(f.created[0].agentId, 'research');
-  assert.equal(f.calls[0][0], 'chat.send');
-  assert.equal(f.opened[0].agentId, 'research');
-  f.observe({ result: { sessions: [{ key: 'agent:research:test', status: 'running' }] } });
-  assert.equal(f.get('article:nth-child(2) progress').hidden, false);
+test('a new room is empty until agents are added, and edits can add or remove several', async t => {
+  const f = await fixture(t, { members: [] });
+  assert.equal(f.get('.avr-empty').hidden, false);
+  f.button('Add agents').click();
+  const search = f.get('.avr-sheet input[type=search]');
+  search.value = 's';
+  search.dispatchEvent(new window.Event('input'));
+  f.button('Select all').click();
+  f.button('Done').click();
+  assert.deepEqual([...document.querySelectorAll('.avr-name')].map(el => el.textContent).sort(), ['Furniture Ads', 'Furniture Site', 'Furniture Store']);
+  f.button('Edit room').click();
+  for (const box of document.querySelectorAll('.avr-option input')) if (box.value !== 'site') box.click();
+  f.button('Done').click();
+  assert.equal(document.querySelectorAll('.avr-tile').length, 1);
+  assert.deepEqual(JSON.parse(window.localStorage.getItem('agent-voice-room:members')), ['site']);
 });
 
-test('a quick tap keeps recording until the second tap, including after a lost pointer', async t => {
-  const f = await fixture(t, { heard: ['A direct note', 'and more'] });
-  const mic = f.get('article .avr-mic');
-  await f.tap(mic);
-  assert.equal(f.recorders[0].state, 'recording');
-  await f.tap(mic);
-  assert.equal(f.get('textarea').value, 'A direct note');
-  assert.equal(f.get('select').value, 'ops');
-  const allow = f.holdPermission();
-  await f.pointer(mic, 'pointerdown');
-  await f.pointer(mic, 'pointercancel');
-  allow();
-  await flush();
-  assert.equal(f.recorders[1].state, 'recording');
-  await f.tap(mic);
-  assert.equal(f.get('textarea').value, 'A direct note and more');
+test('holding a tile records, shows it as held, and sends to that agent on release', async t => {
+  const f = await fixture(t, { heard: ['Ads, draft the banner'] });
+  f.pointer(f.face('ads'), 'pointerdown');
+  await sleep(400);
+  assert.equal(f.tile('ads').dataset.state, 'held');
+  await sleep(500);
+  f.pointer(f.face('ads'), 'pointerup');
+  await until(() => f.log.sends.length === 1);
+  assert.equal(f.log.sends[0].sessionKey, 'agent:ads:room');
+  assert.equal(f.log.sends[0].said, 'draft the banner');
+  assert.ok(f.log.uploads.length > 1 && f.log.uploads.every(chunk => chunk.data.length <= 60_000));
+  assert.deepEqual(f.log.uploads[0].names, ['Furniture Ads', 'Furniture Site', 'Furniture Store']);
+  assert.equal(f.log.tracks[0].stopped, true);
+  assert.equal(f.get('.avr-pending'), null, 'no countdown for a hold');
 });
 
-test('failed transcription can be retried; cancel and permission denial are explained', async t => {
-  const f = await fixture(t, { heard: [new Error('Provider unavailable'), 'Second try'] });
-  const mic = f.get('article .avr-mic');
-  await f.tap(mic);
-  await f.tap(mic);
-  assert.match(f.get('form output').textContent, /Provider unavailable/);
-  f.button('Retry transcription').click();
+test('a tap selects, a swipe does nothing, and an interrupted or too-short hold sends nothing', async t => {
+  const f = await fixture(t, { heard: ['should not be used'] });
+  await f.tap(f.face('site'));
+  assert.equal(f.tile('site').dataset.selected, 'true');
+  await f.tap(f.face('site'));
+  assert.equal(f.tile('site').dataset.selected, 'false');
+  f.pointer(f.face('ads'), 'pointerdown');
+  f.pointer(f.face('ads'), 'pointermove', { clientY: 40 });
+  await sleep(400);
+  assert.equal(f.log.recorders.length, 0);
+  f.pointer(f.face('ads'), 'pointerup');
+  assert.equal(f.tile('ads').dataset.selected, 'false');
+  f.pointer(f.face('ads'), 'pointerdown');
+  await sleep(500);
+  f.pointer(f.face('ads'), 'pointercancel');
+  assert.match(f.note(), /Nothing was sent/);
+  await f.hold('ads', 400);
+  assert.match(f.note(), /Too short|ready now/);
+  assert.equal(f.log.sends.length, 0);
+  assert.equal(f.log.uploads.length, 0);
+  assert.ok(f.log.tracks.every(track => track.stopped));
+});
+
+test('in a call, speech is split by name, waits 3 seconds, then sends to everyone at once', async t => {
+  const f = await fixture(t, { heard: ['Ads, write headlines. Site, check checkout.'] });
+  await f.join();
+  await f.utter();
+  await until(() => f.get('.avr-pending'));
+  assert.equal(f.log.sends.length, 0);
+  assert.match(f.get('.avr-pending').textContent, /Furniture Ads: write headlines.*Furniture Site: check checkout/);
+  await until(() => f.log.sends.length === 2, 6000);
+  assert.deepEqual(f.log.sends.map(send => [send.sessionKey, send.said]).sort(), [['agent:ads:room', 'write headlines.'], ['agent:site:room', 'check checkout.']]);
+  f.button('Leave').click();
+  assert.equal(f.log.tracks[0].stopped, true);
+});
+
+test('Undo, or saying cancel that, stops a message before it goes', async t => {
+  const f = await fixture(t, { heard: ['Ads, delete everything.', 'Site, wipe it.', 'Cancel that.'] });
+  await f.join();
+  await f.utter();
+  await until(() => f.get('.avr-pending'));
+  f.button('Undo').click();
+  await f.utter();
+  await until(() => f.get('.avr-pending'));
+  await f.utter();
+  await until(() => !f.get('.avr-pending'));
+  await sleep(3300);
+  assert.equal(f.log.sends.length, 0);
+});
+
+test('with nobody named it asks, with select all; selected tiles skip the question', async t => {
+  const f = await fixture(t, { heard: ['give me a status update', 'ok thanks', 'and the weekly numbers'] });
+  await f.join();
+  await f.utter();
+  await until(() => f.get('.avr-chooser'));
+  assert.match(f.get('.avr-chooser').textContent, /You didn’t name any agents/);
+  assert.equal(f.button('Send', f.get('.avr-chooser')).disabled, true);
+  f.button('Select all').click();
+  f.button('Send', f.get('.avr-chooser')).click();
+  await until(() => f.log.sends.length === 3);
+  await f.utter();
   await flush();
-  assert.equal(f.get('textarea').value, 'Second try');
-  const sent = f.uploads.length;
-  await f.tap(mic);
-  f.button('Cancel').click();
-  await flush();
-  assert.equal(f.uploads.length, sent);
-  assert.equal(f.tracks.at(-1).stopped, true);
+  assert.equal(f.get('.avr-chooser'), null, 'a stray word or two does not interrupt');
+  await f.tap(f.face('store'));
+  await f.utter();
+  await until(() => f.get('.avr-pending'));
+  f.button('Send now').click();
+  await until(() => f.log.sends.length === 4);
+  assert.equal(f.log.sends[3].sessionKey, 'agent:store:room');
+});
+
+test('replies are shortened and spoken strictly one at a time, and the mic ignores them', async t => {
+  const f = await fixture(t, { replies: { ads: `${'A very long account of the headline work. '.repeat(20)}\nSpoken: Headlines are ready.`, site: 'Checkout is fixed.' } });
+  await f.join();
+  await f.type('a question for nobody in particular');
+  f.button('Discard').click();
+  await f.type('Ads, headlines. Site, checkout.');
+  await until(() => f.log.spoken.length === 1 && document.querySelector('.avr-tile[data-state=waiting]'));
+  assert.match(f.log.spoken[0].text, /^Furniture (Ads\. Headlines are ready\.|Site\. Checkout is fixed\.)$/);
+  assert.ok(f.log.sends.every(send => /^(headlines|checkout)\.\n\n\(Voice room: end your reply/.test(send.message)));
+  const uploads = f.log.uploads.length;
+  await f.utter();
+  assert.equal(f.log.uploads.length, uploads, 'does not transcribe its own voice');
+  await sleep(300);
+  assert.equal(f.log.spoken.length, 1, 'the second agent waits its turn');
+  f.log.spoken[0].onend();
+  await until(() => f.log.spoken.length === 2);
+  f.button('Skip').click();
+  assert.equal(document.querySelector('.avr-tile[data-state=speaking]'), null);
+  f.button('Voice on').click();
+  assert.equal(window.localStorage.getItem('agent-voice-room:voice'), 'false');
+  await f.type('Store, quietly');
+  await until(() => f.log.sends.length === 3);
+  assert.equal(f.log.sends[2].message, 'quietly', 'no note while voice is off');
+});
+
+test('a failed send can be retried with the same key; a failed transcription too', async t => {
+  const f = await fixture(t, { failSend: 1, heard: [new Error('Provider down'), 'Ads, second try'] });
+  await f.type('Ads, hello');
+  assert.equal(f.tile('ads').dataset.state, 'failed');
+  f.button('Retry', f.tile('ads')).click();
+  await until(() => f.log.sends.length === 2);
+  assert.equal(f.log.sends[0].idempotencyKey, f.log.sends[1].idempotencyKey);
+  await f.hold('ads');
+  await until(() => f.get('.avr-tray .avr-card'));
+  assert.match(f.note(), /Provider down/);
+  f.button('Retry', f.get('.avr-tray')).click();
+  await until(() => f.log.sends.length === 3);
+  assert.equal(f.log.sends[2].said, 'second try');
+});
+
+test('muted and permission-denied states send nothing and say why', async t => {
+  const f = await fixture(t, { heard: ['Ads, should not happen'] });
+  await f.join();
+  f.button('Mute').click();
+  await f.utter();
+  assert.equal(f.log.uploads.length, 0);
+  f.button('Unmute').click();
   const denied = await fixture(t, { deny: true });
-  await denied.tap(denied.get('.avr-mic'));
-  assert.match(denied.get('form output').textContent, /blocked/);
+  await denied.join();
+  assert.match(denied.note(), /blocked/);
+  assert.ok(denied.button('Join call'));
 });
 
-test('room sessions are remembered and reused after the page is reopened', async t => {
-  const f = await fixture(t, { stored: { ops: 'agent:ops:earlier' } });
-  f.get('select').value = 'ops';
-  f.get('textarea').value = 'follow up';
-  await f.submit();
-  assert.equal(f.created.length, 0);
-  assert.equal(f.calls[0][1].sessionKey, 'agent:ops:earlier');
+test('sessions are reused, deleted ones replaced, and Chat opens the agent’s conversation', async t => {
+  const f = await fixture(t, { stored: { ads: 'agent:ads:earlier', site: 'agent:site:gone' }, gone: ['agent:site:gone'] });
+  await f.type('Ads and Site, hello');
+  await until(() => f.log.sends.length === 2);
+  assert.deepEqual(f.log.sends.map(send => send.sessionKey).sort(), ['agent:ads:earlier', 'agent:site:room']);
+  f.button('Chat', f.tile('ads')).click();
+  await until(() => f.log.opened.length === 1);
+  assert.equal(f.log.opened[0].sessionKey, 'agent:ads:earlier');
 });
 
-test('typed fallback preserves draft on failure and retries the same idempotency key', async t => {
-  const f = await fixture(t, { speech: false, failFirst: true });
-  assert.equal(f.get('.avr-mic').disabled, true);
-  f.get('select').value = 'ops';
-  f.get('textarea').value = 'typed request';
-  await f.submit();
-  assert.equal(f.get('textarea').value, 'typed request');
-  await f.submit();
-  assert.equal(f.get('textarea').value, '');
-  assert.equal(f.created.length, 1);
-  assert.equal(f.calls[0][1].idempotencyKey, f.calls[1][1].idempotencyKey);
-});
-
-test('view disposal releases the microphone and cannot upload', async t => {
-  const f = await fixture(t);
-  await f.tap(f.get('.avr-mic'));
+test('closing the page releases the microphone and nothing sends afterwards', async t => {
+  const f = await fixture(t, { heard: ['Ads, too late'] });
+  await f.join();
+  await f.utter();
+  await until(() => f.get('.avr-pending'));
   f.ctrl.abort();
-  await flush();
-  assert.equal(f.tracks[0].stopped, true);
-  assert.equal(f.uploads.length, 0);
+  await sleep(3300);
+  assert.equal(f.log.sends.length, 0);
+  assert.equal(f.log.tracks[0].stopped, true);
   assert.equal(f.get('.agent-voice-room'), null);
-});
-
-test('an agent list change keeps the recording that is in progress', async t => {
-  const g = await fixture(t, { heard: ['still here'] });
-  await g.tap(g.get('article .avr-mic'));
-  g.host.agents.rows = [...agents, { id: 'new', name: 'New Agent' }];
-  g.notify();
-  await flush();
-  assert.equal(g.get('h2').textContent, 'Agents (3)');
-  assert.equal(g.recorders[0].state, 'recording');
-  await g.tap(g.get('form .avr-mic'));
-  assert.equal(g.get('textarea').value, 'still here');
-});
-
-test('a swipe on a microphone discards; a lost pointer without movement keeps recording', async t => {
-  const f = await fixture(t, { heard: [] });
-  const mic = f.get('.avr-mic');
-  const touch = async (type, y = 0) => { mic.dispatchEvent(Object.assign(new window.Event(type, { cancelable: true }), { isPrimary: true, button: 0, pointerId: 1, pointerType: 'touch', clientX: 0, clientY: y })); await flush(); };
-  await touch('pointerdown');
-  await touch('pointermove', 40);
-  await touch('pointercancel', 40);
-  assert.equal(f.tracks[0].stopped, true);
-  assert.equal(f.uploads.length, 0);
-  assert.equal(mic.dataset.phase, 'idle');
-});
-
-test('deleted sessions are forgotten and replaced on the next send', async t => {
-  const f = await fixture(t, { stored: { ops: 'agent:ops:gone' }, gone: ['agent:ops:gone'] });
-  await flush();
-  f.get('select').value = 'ops';
-  f.get('textarea').value = 'hello';
-  await f.submit();
-  assert.equal(f.created.length, 1);
-  assert.equal(f.calls[0][1].sessionKey, 'agent:ops:test');
-});
-
-test('phones stay in the room after sending; a dock failure never reads as a failed send', async t => {
-  for (const [options, expected] of [[{ narrow: true }, /Tap Open chat/], [{ dockFails: true }, /^Sent to Alex, but/]]) {
-    const f = await fixture(t, options);
-    f.get('select').value = 'ops';
-    f.get('textarea').value = 'hello';
-    await f.submit();
-    assert.match(f.get('form output').textContent, expected);
-    assert.equal(f.get('textarea').value, '');
-    assert.equal(f.opened.length, 0);
-  }
 });

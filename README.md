@@ -1,6 +1,6 @@
 # Agent Voice Room
 
-An MIT-licensed native OpenClaw Control UI page for talking to your configured agents, one turn at a time. Built against OpenClaw `2026.12.4` and Node `24.23.0`.
+An MIT-licensed OpenClaw plugin that turns the Control UI into a call with your agents. Built against OpenClaw `2026.12.4` and Node `24`. It uses only public plugin SDK surfaces: no separate server, API key, core patch, or extra plugin permissions.
 
 ## Install from source
 
@@ -12,21 +12,32 @@ npm run validate
 openclaw plugins install .
 ```
 
-Review and enable the plugin if prompted. In the Control UI served by your Gateway (HTTPS or trusted loopback), open **Agent Voice Room** in Pages or the sidebar. This is native plugin code: it runs with your signed-in Control UI permissions. No separate server, API key, or core patch is required.
+Open **Agent Voice Room** from the sidebar or Pages menu of your Gateway's Control UI over HTTPS or localhost. Native plugin code runs with your signed-in permissions.
 
 ## Use
 
-1. Tap or hold a microphone button and allow browser access. Recordings are converted to 16 kHz WAV in the browser, uploaded to your Gateway, and transcribed by its configured audio provider (`tools.media` / auto-detected), which may be a hosted service with its own cost. Temporary audio files are deleted after transcription.
-2. Hold and release, or tap to start and tap **Stop**. Use an agent's **Hold to talk**, or **Hold to say a name** and say "Hey [agent name], [request]". Recordings end at 60 seconds. **Cancel** discards; **Retry transcription** resends after a failure. Space or Enter toggles recording. You can type instead.
-3. Review the recipient and the transcript. Nothing goes to an agent until you press **Send message**. A missing or ambiguous name requires manual selection. **Open chat** opens an empty chat without sending.
-4. The room creates a normal visible session for the chosen agent on first open/send and remembers it in this browser, so reopening the page reuses it (deleted or archived sessions are replaced). On phone-width screens, sending keeps you in the room; tap **Open chat** to read the reply, because the chat dock covers the page there. Replies appear in the built-in conversation dock when available; otherwise, the room opens standard chat. Agent cards reflect observed session activity, not estimated completion percentages.
+- **Edit room** picks who is in the call (search, select all, clear). The room is remembered in this browser. Named, saved rooms are not built yet.
+- **Join call** opens the microphone. Talk normally; a pause ends each instruction. **Mute**, **Leave**.
+- **Address agents** by name ("Ads, write headlines. Site, check checkout." gives each only its part), several at once ("Ads and Site, …"), "everyone", or "everyone except Ads". A word only one room member has ("Ads" for "Furniture Ads") works at the start of a sentence. Saying only names selects them.
+- **Tap** tiles to select who receives speech without a name. If nobody is named or selected, the room asks who should get it, with **Select all**.
+- Messages send themselves after 3 seconds. **Undo**, **Send now**, or say "cancel that".
+- **Hold a tile** to talk to just that agent; it turns red, and releasing sends immediately. Works with or without joining the call.
+- **Voice on**: agents answer aloud one at a time, using your device's voices, and wait while you are talking or deciding. **Skip** stops the current speaker. The microphone ignores their speech, so you cannot interrupt by voice.
+- **Chat** opens the full conversation. **Type** sends text with the same name routing.
 
-## Implementation and limits
+## What gets sent where
 
-`src/control-ui.ts` registers the native page and navigation, reads the authenticated agent roster, and uses the host's session and dock APIs. Sending uses authenticated `chat.send` with an idempotency key. An unconfirmed submission leaves the draft in place, and an unchanged manual retry reuses that key. `src/routing.ts` uses exact leading name or ID matching (longest unique match). Native UI SDK APIs are experimental; no other host versions are claimed compatible.
+- Audio is converted to WAV in the browser, uploaded to your Gateway in chunks, transcribed by its configured audio provider (which may be a paid hosted service), and deleted. The names of agents in the room are sent as a spelling hint.
+- With **Voice on**, each message carries a visible one-line note asking the agent to end with `Spoken: …`. Only that line is read aloud; without it, only the opening of the reply is. Doing this invisibly would require giving the plugin read access to conversations.
+- The call ends when you switch away from the page, or after five quiet minutes.
 
-Version 0.1 is voice-to-chat, not a full-duplex group call: no always-on listening, simultaneous agents speaking, voice playback, or custom decision/approval cards. A next step is typed, session-scoped decision cards that render a fixed set of choices, never model-authored HTML or implicit approvals.
+## Limits
 
-`npm test` exercises the built browser bundle with a simulated microphone and Gateway. `node test/live/voice.live.mjs <speech.wav> <screenshot-dir>` additionally uses a real browser recorder and your real audio provider. `node test/live/gateway.live.mjs <artifact.tgz> <speech.wav> <screenshot-dir>` walks every control inside the real Control UI on a disposable Gateway with stand-in model and speech services. For a manual smoke test, enable the plugin on a test Gateway, open the page with a compatible browser, try both mic modes and the typed fallback, then verify the new session is owned by the intended agent and its reply appears in the dock.
+One browser tab, foreground only: phones need the page open and the screen on. Replies arrive when each agent finishes, not as live full-duplex conversation, and agents do not hear each other. Approvals still happen in chat. Microphone and speaker behaviour differ between browsers.
 
-See the OpenClaw **Feature plugins** documentation at `docs.openclaw.ai/plugins/feature-plugins` for the public page, session, and dock contracts.
+## Tests
+
+`npm test` covers routing, voice detection, the room in jsdom, and layout in Chromium and WebKit. Opt-in checks:
+
+- `node test/live/gateway.live.mjs <artifact.tgz> <speech.wav> <screenshot-dir>` walks the room inside the real Control UI on a disposable Gateway with stand-in model and speech services.
+- `node test/live/routing.live.mjs <work-dir>` sends synthesized speech through your real transcription provider and checks who it routes to (Windows).

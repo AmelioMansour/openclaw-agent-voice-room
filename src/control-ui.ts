@@ -1,435 +1,728 @@
 import { defineControlUiPlugin, type ControlUiHost, type ControlUiSession } from 'openclaw/plugin-sdk/control-ui';
 import { createFeatureClient, type FeatureClientContract } from 'openclaw/plugin-sdk/feature-contract';
 import type { contract } from './contract.js';
-import { CHUNK_CHARS, MAX_CHUNKS, MAX_TEXT, PAGE, resolveName, titleFor } from './routing.js';
-import { canRecord, describeMicError, MAX_SECONDS, startRecording, toBase64, toUploadable, type Capture } from './recorder.js';
+import { createSegmenter, join, openMicrophone, RATE } from './audio.js';
+import { button, node, relabel } from './dom.js';
+import { canRecord, describeMicError, encodeWav, startRecording, toBase64, toUploadable, type Capture } from './recorder.js';
+import { latestStamp, watchReply, type Reply } from './replies.js';
+import { CHUNK_CHARS, MAX_CHUNKS, MAX_TEXT, PAGE, route, titleFor, type Agent, type Part } from './routing.js';
+import { ROOM_NOTE, toSpoken } from './spoken.js';
+import { createVoice } from './voice.js';
 import './control-ui.css';
 
 const client = { pluginId: PAGE, operations: { transcribe: { kind: 'action' } } } satisfies FeatureClientContract<typeof contract>;
-const HOLD_MS = 600;
-const STORE = 'agent-voice-room:sessions';
-const DRAFT = 'agent-voice-room:draft';
-const SCROLL_MS = 500;
+const STORE = { sessions: 'agent-voice-room:sessions', members: 'agent-voice-room:members', voice: 'agent-voice-room:voice' };
+const HOLD_DELAY_MS = 250;
+const MIN_HOLD_MS = 500;
+const SCROLL_PX = 10;
+const UNDO_SECONDS = 3;
+const IDLE_LEAVE_MS = 5 * 60_000;
+const ECHO_TAIL_MS = 700;
 const TRANSCRIBE_TIMEOUT_MS = 90_000;
-const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string) => {
-  const el = document.createElement(tag);
-  if (text) el.textContent = text;
-  return el;
+const CANCEL_WORDS = /^\W*(undo|cancel( that)?|never ?mind|scratch that)\W*$/i;
+
+type Tile = {
+  el: HTMLElement; face: HTMLButtonElement; state: HTMLElement; caption: HTMLElement;
+  progress: HTMLProgressElement; chat: HTMLButtonElement; retry: HTMLButtonElement;
 };
-const glyphs = {
-  mic: 'M12 15a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v7a3 3 0 0 0 3 3ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6',
-  chat: 'M21 11.5a8.5 8.5 0 0 1-8.5 8.5H3l1.7-4.2A8.5 8.5 0 1 1 21 11.5Z',
-  refresh: 'M20 7v5h-5M4 17v-5h5m-4.2-3A8 8 0 0 1 18 6l2 3M4 15l2 3a8 8 0 0 0 13.2-3',
-  arrow: 'M7 17 17 7M7 7h10v10',
-  send: 'm4 4 17 8-17 8 3-8-3-8Zm3 8h14',
-  chevron: 'm6 9 6 6 6-6',
-} as const;
-const button = (text: string, icon?: keyof typeof glyphs) => {
-  const el = Object.assign(node('button'), { type: 'button' });
-  if (icon) {
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    const path = document.createElementNS(svg.namespaceURI, 'path');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('aria-hidden', 'true');
-    svg.setAttribute('focusable', 'false');
-    path.setAttribute('d', glyphs[icon]);
-    svg.append(path);
-    el.append(svg);
-  }
-  el.append(node('span', text));
-  return el;
+type Work = { phase: 'idle' | 'sending' | 'working' | 'replied' | 'failed'; caption: string; stop?: () => void; failed?: { text: string; message: string; idempotencyKey: string } };
+type Hold = { agentId: string; phase: 'waiting' | 'starting' | 'recording'; timer: number; startedAt: number; x: number; y: number; frames?: Float32Array[]; capture?: Capture };
+
+const read = <T>(key: string, fallback: T): T => {
+  try { return (JSON.parse(window.localStorage.getItem(key) ?? 'null') as T) ?? fallback; } catch { return fallback; }
 };
+const write = (key: string, value: unknown) => {
+  try { window.localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage is optional */ }
+};
+const list = (names: string[]) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
 
 function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSignal) {
-  const root = node('section');
-  root.className = 'agent-voice-room';
-  const frame = node('div');
-  frame.className = 'avr-frame';
-  const roster = node('div');
-  roster.className = 'avr-roster';
-  const note = node('output');
-  note.setAttribute('aria-live', 'polite');
-  const supported = canRecord();
-  const privacy = node('p', supported ? 'Recordings are transcribed by your Gateway’s audio provider. Nothing is sent to an agent until you press Send.' : 'This browser can’t record here. Open the HTTPS dashboard in Safari or Chrome, or type instead.');
-  privacy.className = 'avr-muted';
   const feature = createFeatureClient<typeof contract>(client, host);
-  const form = node('form');
-  const recipientLabel = node('label', 'Send to ');
-  const recipient = node('select');
-  recipientLabel.append(recipient);
-  const draft = Object.assign(node('textarea'), { rows: 3, maxLength: MAX_TEXT, placeholder: 'Type a message or review your transcript' });
-  draft.setAttribute('aria-label', 'Message draft');
-  const send = Object.assign(button('Send message', 'send'), { type: 'submit', className: 'avr-primary' });
-  const open = button('Open chat', 'chat');
-  const nameMic = button('Hold to say a name', 'mic');
-  nameMic.className = 'avr-mic';
-  const cancel = button('Cancel');
-  const again = button('Retry transcription', 'refresh');
-  cancel.hidden = again.hidden = true;
-  const refresh = button('Refresh', 'refresh');
-  refresh.setAttribute('aria-label', 'Refresh agents');
-  const micRow = node('div');
-  micRow.className = 'avr-actions';
-  micRow.append(nameMic, cancel, again);
-  const header = node('header');
-  header.className = 'avr-heading';
-  header.append(node('h1', 'Agent Voice Room'), node('p', 'Hold and release, or tap to start and tap to stop. Say “Hey [agent name]” to pick who gets it.'));
-  const rosterHeader = node('div');
-  rosterHeader.className = 'avr-roster-heading';
-  const rosterTitle = node('h2', 'Agents');
-  rosterHeader.append(rosterTitle, refresh);
-  const actions = node('div');
-  actions.className = 'avr-actions';
-  actions.append(send, open);
-  note.textContent = 'Ready to record or type.';
-  form.append(micRow, note, recipientLabel, draft, actions, privacy);
-  root.append(header, form, rosterHeader, roster);
+  const supported = canRecord();
+  let disposed = false;
+  const alive = () => !disposed && !signal.aborted;
+
+  const stored = read<unknown>(STORE.members, []);
+  let members: string[] = Array.isArray(stored) ? stored.filter((id): id is string => typeof id === 'string') : [];
+  const keys = new Map<string, string>(Object.entries(read<Record<string, string>>(STORE.sessions, {})).filter(([, key]) => typeof key === 'string'));
+  const remember = () => write(STORE.sessions, Object.fromEntries(keys));
+  const selected = new Set<string>();
+  const work = new Map<string, Work>();
+  const tiles = new Map<string, Tile>();
+  const creating = new Map<string, Promise<string>>();
+  let sessions: readonly ControlUiSession[] = [];
+  let voiceOn = read<boolean>(STORE.voice, true) !== false;
+  let speakingId: string | null = null;
+  let waiting: readonly string[] = [];
+  let hold: Hold | undefined;
+  let transcribing = 0;
+  let queue: Promise<void> = Promise.resolve();
+  let rosterSignature = '';
+
+  const agentFor = (id: string): Agent | undefined => host.agents.rows.find(agent => agent.id === id);
+  const roomAgents = () => members.map(agentFor).filter((agent): agent is Agent => Boolean(agent));
+  const nameOf = (id: string) => { const agent = agentFor(id); return agent ? titleFor(agent) : id; };
+  const workFor = (id: string) => {
+    let item = work.get(id);
+    if (!item) work.set(id, item = { phase: 'idle', caption: '' });
+    return item;
+  };
+
+  // Layout
+  const frame = node('div', undefined, 'avr-frame');
+  const root = node('section', undefined, 'agent-voice-room');
+  const header = node('header', undefined, 'avr-heading');
+  const title = node('h1', 'Voice Room');
+  const edit = button('Edit room', 'people');
+  header.append(title, edit);
+  const stage = node('div', undefined, 'avr-stage');
+  const empty = node('div', undefined, 'avr-empty');
+  const add = button('Add agents', 'people', 'avr-primary');
+  empty.append(node('p', 'Your room is empty. Choose who joins the call.'), add);
+  const tray = node('div', undefined, 'avr-tray');
+  const dock = node('div', undefined, 'avr-dock');
+  const note = node('output', undefined, 'avr-note');
+  note.setAttribute('aria-live', 'polite');
+  const typing = node('form', undefined, 'avr-typing');
+  typing.hidden = true;
+  const input = Object.assign(node('input'), { type: 'text', maxLength: MAX_TEXT, placeholder: 'Ads, write three headlines…' });
+  input.setAttribute('aria-label', 'Type to the room');
+  typing.append(input, Object.assign(button('Send', undefined, 'avr-primary'), { type: 'submit' }));
+  const controls = node('div', undefined, 'avr-controls');
+  const join_ = button('Join call', 'phone', 'avr-primary');
+  const mute = button('Mute', 'mic');
+  const leave = button('Leave', 'leave');
+  const speaker = button('Voice on', 'speaker');
+  const stopSpeech = button('Skip', 'stop');
+  const type = button('Type', 'keyboard');
+  controls.append(join_, mute, leave, stopSpeech, speaker, type);
+  dock.append(tray, note, typing, controls);
+  const hint = node('p', 'Say a name or “everyone”, tap to pick, or hold to talk. Your Gateway’s provider transcribes the audio.', 'avr-hint');
+  root.append(header, hint, empty, stage, dock);
   frame.append(root);
   container.append(frame);
 
-  const keys = new Map<string, string>();
-  try { for (const [id, key] of Object.entries(JSON.parse(window.localStorage.getItem(STORE) ?? '{}'))) if (typeof key === 'string') keys.set(id, key); }
-  catch { /* storage unavailable: sessions last for this view only */ }
-  const remember = () => { try { window.localStorage.setItem(STORE, JSON.stringify(Object.fromEntries(keys))); } catch { /* optional */ } };
-  for (const [id, key] of keys) {
-    void host.request<{ session?: { archived?: boolean } | null }>('sessions.describe', { key }).then(found => {
-      if (!alive() || keys.get(id) !== key || (found?.session && !found.session.archived) || found?.session === undefined) return;
-      keys.delete(id);
-      remember();
-      update();
-    }, () => { /* keep it; status can be checked on the next visit */ });
-  }
-  let wanted = '';
-  try {
-    const saved = JSON.parse(window.sessionStorage.getItem(DRAFT) ?? '{}');
-    if (typeof saved.text === 'string') draft.value = saved.text.slice(0, MAX_TEXT);
-    if (typeof saved.agentId === 'string') wanted = saved.agentId;
-  } catch { /* storage unavailable */ }
-  const keepDraft = () => {
-    if (!cards.size) return;
-    try { window.sessionStorage.setItem(DRAFT, JSON.stringify({ text: draft.value, agentId: recipient.value })); } catch { /* optional */ }
-  };
-  let micGranted = false;
-  let sessions: readonly ControlUiSession[] = [];
-  type Take = { button: HTMLButtonElement; agentId?: string; phase: 'starting' | 'recording' | 'transcribing'; holding: boolean; startedAt: number; capture?: Capture; tick?: number };
-  let active: Take | undefined;
-  let failedAudio: { audio: Blob; agentId?: string } | undefined;
-  let busy = false;
-  let refreshing = false;
-  let statusUnavailable = false;
-  let disposed = false;
-  let retry: { sessionKey: string; message: string; idempotencyKey: string } | undefined;
-  let agentSignature = '';
-  const alive = () => !disposed && !signal.aborted;
   const say = (text: string) => { if (alive()) note.textContent = text; };
-  const cards = new Map<string, { mic: HTMLButtonElement; activity: HTMLOutputElement; progress: HTMLProgressElement; select: HTMLButtonElement; chat: HTMLButtonElement; full: HTMLButtonElement; card: HTMLElement; detail: HTMLDetailsElement }>();
-  const expanded = new Set<string>();
-  function update() {
-    if (!alive()) return;
-    const selected = Boolean(host.agents.rows.some(row => row.id === recipient.value));
-    const blocked = (control: HTMLButtonElement) => !supported || busy || (!!active && (active.button !== control || active.phase === 'transcribing'));
-    nameMic.disabled = (!cards.size && !active) || blocked(nameMic);
-    keepDraft();
-    cancel.hidden = !active;
-    again.hidden = !failedAudio || !!active;
-    paint(nameMic, 'Hold to say a name');
-    refresh.disabled = refreshing || busy || !!active;
-    refresh.setAttribute('aria-busy', String(refreshing));
-    send.disabled = busy || !!active || !selected || !draft.value.trim();
-    open.disabled = busy || !!active || !selected;
-    recipient.disabled = busy || !!active;
-    draft.readOnly = busy || !!active;
-    for (const [id, card] of cards) {
-      const row = sessions.find(session => session.key === keys.get(id));
-      card.mic.disabled = blocked(card.mic);
-      paint(card.mic, 'Hold to talk');
-      card.select.disabled = card.chat.disabled = card.full.disabled = busy || !!active;
-      card.select.setAttribute('aria-pressed', String(id === recipient.value));
-      card.card.dataset.selected = String(id === recipient.value);
-      const working = !statusUnavailable && (!!row?.hasActiveRun || row?.status === 'running' || row?.status === 'queued');
-      card.progress.hidden = !working;
-      card.activity.value = !keys.has(id) ? 'No room session' : statusUnavailable ? 'Status unavailable' : row?.status === 'queued' ? 'Queued' : working ? 'Running' : row?.status ? row.status[0].toUpperCase() + row.status.slice(1) : 'Session ready';
-      card.activity.dataset.state = working ? 'active' : row?.status === 'failed' && !statusUnavailable ? 'error' : 'idle';
-    }
-  }
-  const clock = (ms: number) => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
-  function paint(control: HTMLButtonElement, idle: string) {
-    const take = active?.button === control ? active : undefined;
-    const label = !take ? idle : take.phase === 'starting' ? 'Starting…' : take.phase === 'transcribing' ? 'Transcribing…' : `Stop ${clock(Date.now() - take.startedAt)}`;
-    control.querySelector('span')!.textContent = label;
-    control.setAttribute('aria-pressed', String(take?.phase === 'recording'));
-    control.dataset.phase = take?.phase ?? 'idle';
-  }
-  function endTake(message?: string) {
-    const take = active;
-    if (!take) return;
-    active = undefined;
-    window.clearInterval(take.tick);
-    take.capture?.cancel();
-    if (message !== undefined) say(message);
+  const request = <T>(method: string, params?: Record<string, unknown>) => host.request<T>(method, params);
+
+  // Spoken replies
+  let quietUntil = 0;
+  const voice = createVoice((speaking, queued) => {
+    if (speakingId && !speaking) quietUntil = Date.now() + ECHO_TAIL_MS;
+    speakingId = speaking;
+    waiting = queued;
+    update();
+  });
+  if (!voice.supported) voiceOn = false;
+
+  // Call microphone
+  const segmenter = createSegmenter();
+  let call: { phase: 'off' | 'starting' | 'on'; muted: boolean; mic?: { close: () => void }; heardAt: number; wake?: WakeLockSentinel } = { phase: 'off', muted: false, heardAt: 0 };
+
+  function leaveCall(message?: string) {
+    if (call.phase === 'off') return;
+    call.mic?.close();
+    void call.wake?.release().catch(() => {});
+    call = { phase: 'off', muted: false, heardAt: 0 };
+    segmenter.reset();
+    if (hold?.frames) endHold();
+    if (message) say(message);
     update();
   }
-  async function transcribe(recorded: Blob) {
-    const audio = await toUploadable(recorded);
-    if (!audio) return null;
+
+  function onFrame(samples: Float32Array) {
+    if (!alive() || call.phase !== 'on') return;
+    if (hold?.frames) { hold.frames.push(samples); return; }
+    // Never listen to our own speakers, or while muted. A tap that has not become a hold changes nothing.
+    if (call.muted || speakingId || (hold && hold.phase !== 'waiting') || Date.now() < quietUntil) { segmenter.reset(); return; }
+    const before = segmenter.speaking;
+    const utterance = segmenter.push(samples);
+    if (segmenter.speaking) call.heardAt = Date.now();
+    if (segmenter.speaking !== before) {
+      giveFloor();
+      say(segmenter.speaking ? 'Hearing you…' : 'Listening.');
+    }
+    if (utterance) hear(encodeWav(utterance, RATE), handleSpeech);
+    else if (!segmenter.speaking && Date.now() - call.heardAt > IDLE_LEAVE_MS) leaveCall('Left the call after five quiet minutes.');
+  }
+
+  async function joinCall() {
+    if (call.phase !== 'off' || !supported) return;
+    voice.unlock();
+    call = { phase: 'starting', muted: false, heardAt: Date.now() };
+    const mine = call;
+    say('Starting the microphone… allow access if asked.');
+    update();
+    try {
+      const mic = await openMicrophone(onFrame, () => leaveCall('The microphone stopped. Join again.'));
+      if (!alive() || call !== mine) { mic.close(); return; }
+      call.mic = mic;
+      call.phase = 'on';
+      call.heardAt = Date.now();
+      navigator.wakeLock?.request('screen').then(lock => { if (call === mine) call.wake = lock; else void lock.release(); }, () => {});
+      say(members.length ? 'Listening. Just talk.' : 'Listening. Add agents to your room.');
+    } catch (error) {
+      if (call === mine) call = { phase: 'off', muted: false, heardAt: 0 };
+      say(describeMicError(error));
+    }
+    update();
+  }
+
+  // Transcription, kept in the order things were said
+  async function transcribe(audio: Blob) {
     const data = await toBase64(audio);
     const total = Math.ceil(data.length / CHUNK_CHARS);
-    if (total > MAX_CHUNKS) throw new Error('That recording is too large. Try a shorter message.');
+    if (total > MAX_CHUNKS) throw new Error('That was too long. Try a shorter message.');
     const uploadId = crypto.randomUUID();
+    const names = roomAgents().slice(0, 100).map(agent => titleFor(agent).slice(0, 120));
     let text = '';
     for (let index = 0; index < total; index++) {
-      ({ text } = await feature.invoke('transcribe', { uploadId, index, total, mime: audio.type, data: data.slice(index * CHUNK_CHARS, (index + 1) * CHUNK_CHARS) }));
+      ({ text } = await feature.invoke('transcribe', { uploadId, index, total, mime: audio.type, data: data.slice(index * CHUNK_CHARS, (index + 1) * CHUNK_CHARS), names }));
     }
     return text.trim();
   }
-  function review(text: string, agentId?: string) {
-    const route = agentId ? { agentId, text } : resolveName(text, host.agents.rows);
-    const existing = draft.value.trim();
-    const unmatched = !route.agentId;
-    if (route.agentId) recipient.value = route.agentId;
-    draft.value = [existing, route.text].filter(Boolean).join(' ').slice(0, draft.maxLength);
-    const agent = host.agents.rows.find(row => row.id === recipient.value);
-    say(!agent ? 'No agent name matched. Choose who to send to.' : unmatched ? `No agent name heard. Still addressed to ${titleFor(agent)}.` : draft.value ? `Review, then send to ${titleFor(agent)}.` : `${titleFor(agent)} selected. Add a message.`);
+
+  function hear(audio: Blob, then: (text: string) => void) {
+    transcribing++;
     update();
-    form.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
-  }
-  async function finish(take: Take, audio: Blob, limited = false) {
-    if (!alive() || active !== take) return;
-    window.clearInterval(take.tick);
-    if (!audio.size) { endTake('Nothing was recorded. Try again.'); return; }
-    take.phase = 'transcribing';
-    say('Transcribing…');
-    update();
-    try {
+    const result = (async () => {
       let timer = 0;
-      const text = await Promise.race([
+      return Promise.race([
         transcribe(audio),
         new Promise<never>((_, reject) => { timer = window.setTimeout(() => reject(new Error('The Gateway took too long to answer.')), TRANSCRIBE_TIMEOUT_MS); }),
       ]).finally(() => window.clearTimeout(timer));
-      if (!alive() || active !== take) return;
-      active = undefined;
-      failedAudio = undefined;
-      if (text) {
-        review(text, take.agentId);
-        if (limited) say(`Stopped at ${MAX_SECONDS} seconds. ${note.textContent}`);
-      } else {
-        say(text === null ? 'No sound was picked up. Check your microphone and try again.' : 'No speech heard. Try again a little closer to the mic.');
+    })();
+    result.catch(() => {});
+    queue = queue.then(async () => {
+      try {
+        const text = await result;
+        if (!alive()) return;
+        if (text) then(text);
+        else say('No speech heard.');
+      } catch (error) {
+        if (!alive()) return;
+        const message = host.redact(error instanceof Error ? error.message : String(error));
+        say(`Transcription failed: ${message}`);
+        offerRetry(audio, then);
+      } finally {
+        transcribing--;
         update();
       }
-    } catch (error) {
-      if (!alive() || active !== take) return;
-      active = undefined;
-      failedAudio = { audio, agentId: take.agentId };
-      say(`Transcription failed: ${host.redact(error instanceof Error ? error.message : String(error))}`);
+    });
+  }
+
+  function offerRetry(audio: Blob, then: (text: string) => void) {
+    const card = node('div', undefined, 'avr-card');
+    const again = button('Retry', undefined, 'avr-primary');
+    const drop = button('Discard');
+    again.onclick = () => { card.remove(); say('Transcribing…'); hear(audio, then); };
+    drop.onclick = () => card.remove();
+    const actions = node('div', undefined, 'avr-actions');
+    actions.append(again, drop);
+    card.append(node('p', 'That recording wasn’t transcribed.'), actions);
+    tray.append(card);
+  }
+
+  // Routing and the short undo window
+  const pending = new Set<{ cancel: () => void }>();
+
+  function handleSpeech(text: string) {
+    if (CANCEL_WORDS.test(text)) {
+      const last = [...pending].at(-1);
+      last?.cancel();
+      say(last ? 'Canceled.' : 'Nothing waiting to cancel.');
+      return;
+    }
+    const agents = roomAgents();
+    if (!agents.length) { say('Add agents to your room first.'); return; }
+    const parts = route(text, agents);
+    if (parts.length && parts.every(part => !part.text)) {
+      selected.clear();
+      parts.forEach(part => selected.add(part.agentId));
+      say(`Talking to ${list(parts.map(part => nameOf(part.agentId)))}. Go ahead.`);
       update();
+    } else if (parts.length) schedule(parts.filter(part => part.text));
+    else if (selected.size) schedule([...selected].map(agentId => ({ agentId, text })));
+    // Room noise often transcribes as a stray word or two; don't interrupt for that.
+    else if (text.split(/\s+/).length <= 2) say(`Heard “${text}”. Say an agent’s name first.`);
+    else choose(text);
+  }
+
+  function schedule(parts: Part[]) {
+    const card = node('div', undefined, 'avr-card avr-pending');
+    const head = node('strong');
+    const items = node('ul');
+    for (const part of parts) {
+      const item = node('li');
+      item.append(node('b', `${nameOf(part.agentId)}: `), part.text);
+      items.append(item);
+    }
+    const undo = button('Undo');
+    const now = button('Send now', undefined, 'avr-primary');
+    const actions = node('div', undefined, 'avr-actions');
+    actions.append(undo, now);
+    card.append(head, items, actions);
+    tray.append(card);
+    let left = UNDO_SECONDS;
+    const paint = () => { head.textContent = `Sending in ${left}…`; };
+    const entry = { cancel: () => { window.clearInterval(timer); pending.delete(entry); card.remove(); update(); } };
+    const go = () => { entry.cancel(); for (const part of parts) void sendTo(part.agentId, part.text); };
+    const timer = window.setInterval(() => { if (--left <= 0) go(); else paint(); }, 1000);
+    pending.add(entry);
+    undo.onclick = () => { entry.cancel(); say('Canceled.'); };
+    now.onclick = go;
+    paint();
+    update();
+    say(`Sending to ${list(parts.map(part => nameOf(part.agentId)))}.`);
+  }
+
+  // "You didn't name anyone"
+  let chooser: { card: HTMLElement; add: (text: string) => void } | undefined;
+  function choose(text: string) {
+    if (chooser) { chooser.add(text); return; }
+    let message = text;
+    const picked = new Set<string>();
+    const card = node('div', undefined, 'avr-card avr-chooser');
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-label', 'Choose who gets this');
+    const quote = node('blockquote', message);
+    const chips = node('div', undefined, 'avr-chips');
+    const all = button('Select all');
+    const go = button('Send', undefined, 'avr-primary');
+    const drop = button('Discard');
+    const paint = () => {
+      go.disabled = !picked.size;
+      for (const chip of chips.querySelectorAll('button')) chip.setAttribute('aria-pressed', String(picked.has(chip.dataset.agent!)));
+    };
+    for (const agent of roomAgents()) {
+      const chip = button(titleFor(agent), undefined, 'avr-chip');
+      chip.dataset.agent = agent.id;
+      chip.onclick = () => { if (!picked.delete(agent.id)) picked.add(agent.id); paint(); };
+      chips.append(chip);
+    }
+    const close = () => { chooser = undefined; card.remove(); update(); };
+    all.onclick = () => { roomAgents().forEach(agent => picked.add(agent.id)); paint(); };
+    go.onclick = () => { close(); for (const id of picked) void sendTo(id, message); };
+    drop.onclick = () => { close(); say('Discarded.'); };
+    const actions = node('div', undefined, 'avr-actions');
+    actions.append(all, go, drop);
+    card.append(node('strong', 'You didn’t name any agents. Who should get this?'), quote, chips, actions);
+    tray.append(card);
+    chooser = { card, add: more => { message = `${message} ${more}`.slice(0, MAX_TEXT); quote.textContent = message; } };
+    paint();
+    update();
+    say('Choose who gets that.');
+  }
+
+  // Sending and waiting for replies
+  function sessionFor(agentId: string) {
+    const existing = keys.get(agentId);
+    if (existing) return Promise.resolve(existing);
+    let promise = creating.get(agentId);
+    if (!promise) {
+      promise = host.sessions.create({ agentId, displayName: `Voice Room · ${nameOf(agentId)}` })
+        .then(key => {
+          if (!key) throw new Error('The Gateway did not create the session.');
+          keys.set(agentId, key);
+          remember();
+          return key;
+        })
+        .finally(() => creating.delete(agentId));
+      creating.set(agentId, promise);
+    }
+    return promise;
+  }
+
+  async function sendTo(agentId: string, text: string, retried?: { message: string; idempotencyKey: string }) {
+    if (!alive()) return;
+    // A retry resends exactly the same message under the same key. Slash commands are left untouched.
+    const message = retried?.message ?? (voiceOn && !text.startsWith('/') ? `${text}\n\n${ROOM_NOTE}` : text);
+    const idempotencyKey = retried?.idempotencyKey ?? crypto.randomUUID();
+    const item = workFor(agentId);
+    item.phase = 'sending';
+    item.caption = `You: ${text}`;
+    item.failed = undefined;
+    update();
+    try {
+      const key = await sessionFor(agentId);
+      const after = await latestStamp(request, key).catch(() => 0);
+      if (!alive()) return;
+      await host.request('chat.send', { sessionKey: key, message, idempotencyKey });
+      if (!alive()) return;
+      item.phase = 'working';
+      item.stop?.();
+      item.stop = watchReply(request, key, text, after, reply => answered(agentId, reply));
+      say(`Sent to ${nameOf(agentId)}.`);
+    } catch (error) {
+      if (!alive()) return;
+      const message = host.redact(error instanceof Error ? error.message : String(error));
+      if (/archived|session not found|unknown session/i.test(message)) { keys.delete(agentId); remember(); }
+      item.phase = 'failed';
+      item.caption = `Couldn’t send: ${text}`;
+      item.failed = { text, message, idempotencyKey };
+      say(`Couldn’t confirm the message to ${nameOf(agentId)}: ${message}`);
+    }
+    update();
+  }
+
+  function answered(agentId: string, reply: Reply) {
+    if (!alive()) return;
+    const item = workFor(agentId);
+    if ('error' in reply) {
+      item.phase = 'failed';
+      item.caption = reply.error;
+      update();
+      return;
+    }
+    const spoken = toSpoken(reply.text);
+    item.phase = 'replied';
+    item.caption = spoken;
+    if (voiceOn && members.includes(agentId)) voice.add({ agentId, seat: members.indexOf(agentId), text: `${nameOf(agentId)}. ${spoken}` });
+    update();
+  }
+
+  async function openChat(agentId: string) {
+    try {
+      const key = await sessionFor(agentId);
+      if (!alive()) return;
+      if (host.dock) host.dock.openSession({ sessionKey: key, agentId, label: nameOf(agentId), context: { page: PAGE } });
+      else host.sessions.open({ sessionKey: key });
+    } catch (error) {
+      say(`Couldn’t open the chat: ${host.redact(error instanceof Error ? error.message : String(error))}`);
     }
   }
-  async function startTake(control: HTMLButtonElement, agentId?: string, holding = false) {
-    if (!alive() || !supported || active || busy) return;
-    const take: Take = { button: control, agentId, phase: 'starting', holding, startedAt: 0 };
-    active = take;
-    failedAudio = undefined;
-    say('Starting microphone… allow access if asked.');
+
+  // Hold a tile: talk to just that agent, send on release
+  function endHold(message?: string) {
+    const current = hold;
+    if (!current) return;
+    hold = undefined;
+    window.clearTimeout(current.timer);
+    current.capture?.cancel();
+    segmenter.reset();
+    if (message !== undefined) say(message);
+    update();
+  }
+
+  function deliver(agentId: string, audio: Blob) {
+    say(`Sending to ${nameOf(agentId)}…`);
+    hear(audio, text => {
+      const agent = agentFor(agentId);
+      const named = agent ? route(text, [agent])[0] : undefined;
+      void sendTo(agentId, named?.text || text);
+    });
+  }
+
+  async function startHold(current: Hold) {
+    if (!alive() || hold !== current) return;
+    // The user has the floor: stop whoever is speaking.
+    current.phase = 'starting';
+    giveFloor();
+    if (speakingId) voice.skip();
+    segmenter.reset();
+    if (call.phase === 'on') {
+      current.phase = 'recording';
+      current.startedAt = Date.now();
+      current.frames = [];
+      say(`Talking to ${nameOf(current.agentId)}. Release to send.`);
+      update();
+      return;
+    }
+    say('Starting the microphone…');
     update();
     try {
       const capture = await startRecording(
-        (audio, limited) => void finish(take, audio, limited),
-        message => { if (active === take) endTake(message); },
+        audio => void toUploadable(audio).then(
+          wav => { if (!alive()) return; if (wav) deliver(current.agentId, wav); else say('No sound was picked up. Check your microphone.'); },
+          () => say('That recording couldn’t be read. Try again.'),
+        ),
+        message => { if (hold === current) endHold(message); },
       );
-      if (!alive() || active !== take) { capture.cancel(); return; }
-      micGranted = true;
-      take.capture = capture;
-      take.phase = 'recording';
-      take.startedAt = Date.now();
-      take.tick = window.setInterval(() => paint(take.button, ''), 500);
-      say(take.holding ? 'Listening… release to review.' : 'Listening… tap Stop when done.');
+      if (!alive() || hold !== current) { capture.cancel(); return; }
+      current.capture = capture;
+      current.phase = 'recording';
+      current.startedAt = Date.now();
+      say(`Talking to ${nameOf(current.agentId)}. Release to send.`);
       update();
     } catch (error) {
-      if (active === take) endTake(describeMicError(error));
+      if (hold === current) endHold(describeMicError(error));
     }
   }
-  function release(control: HTMLButtonElement) {
-    const take = active;
-    if (take?.button !== control || !take.holding) return;
-    take.holding = false;
-    if (take.phase !== 'recording') return;
-    if (Date.now() - take.startedAt >= HOLD_MS) take.capture?.stop();
-    else say('Listening… tap Stop when done.');
+
+  function releaseHold(agentId: string) {
+    const current = hold;
+    if (!current || current.agentId !== agentId) return;
+    if (current.phase === 'waiting') {
+      endHold();
+      toggle(agentId);
+      return;
+    }
+    if (current.phase === 'starting') { endHold('Microphone is ready now. Hold again and talk.'); return; }
+    if (Date.now() - current.startedAt < MIN_HOLD_MS) { endHold('Too short. Hold while you talk.'); return; }
+    if (current.frames) {
+      const samples = join(current.frames);
+      endHold();
+      if (samples.some(sample => Math.abs(sample) > 0.01)) deliver(agentId, encodeWav(samples, RATE));
+      else say('No sound was picked up.');
+    } else {
+      hold = undefined;
+      current.capture?.stop();
+      update();
+    }
   }
-  function press(control: HTMLButtonElement, agentId: string | undefined, holding: boolean) {
-    if (!active) void startTake(control, agentId, holding);
-    else if (active.button === control && active.phase === 'recording') active.capture?.stop();
+
+  function beginPress(agentId: string, x: number, y: number, delay: number) {
+    if (hold || !supported) return;
+    voice.unlock();
+    const current: Hold = { agentId, phase: 'waiting', timer: 0, startedAt: 0, x, y };
+    hold = current;
+    current.timer = window.setTimeout(() => void startHold(current), delay);
   }
-  function bindMic(control: HTMLButtonElement, id?: string) {
-    control.setAttribute('aria-pressed', 'false');
-    let down = { at: 0, x: 0, y: 0, touch: false, moved: false };
-    control.onpointerdown = (event) => {
-      if (event.isPrimary === false || event.button > 0 || control.disabled) return;
-      try { control.setPointerCapture?.(event.pointerId); } catch { /* pointer already released */ }
-      down = { at: Date.now(), x: event.clientX, y: event.clientY, touch: event.pointerType === 'touch', moved: false };
-      press(control, id, true);
-    };
-    control.onpointermove = (event) => { if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) down.moved = true; };
-    control.onpointerup = () => release(control);
-    // A permission prompt or system gesture can take the pointer away. Keep recording; the user taps Stop.
-    const lost = () => {
-      if (active?.button !== control || !active.holding) return;
-      active.holding = false;
-      if (active.phase === 'recording') say('Listening… tap Stop when done.');
-    };
-    control.onlostpointercapture = lost;
-    control.onpointercancel = () => {
-      const scrolled = down.touch && (down.moved || (micGranted && Date.now() - down.at < SCROLL_MS));
-      if (scrolled && active?.button === control && active.holding) endTake('');
-      else lost();
-    };
-    control.onkeydown = (event) => { if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault(); };
-    // Keyboard and assistive-technology activation arrive as a click without a pointer.
-    control.onclick = (event) => { if (event.detail === 0) press(control, id, false); };
-    control.oncontextmenu = (event) => event.preventDefault();
+
+  function toggle(agentId: string) {
+    if (!selected.delete(agentId)) selected.add(agentId);
+    say(selected.size ? `Talking to ${list([...selected].map(nameOf))}.` : 'No one selected. Say names, or tap tiles.');
+    update();
   }
-  bindMic(nameMic);
-  cancel.onclick = () => { failedAudio = undefined; endTake('Recording discarded.'); };
-  again.onclick = () => {
-    const saved = failedAudio;
-    if (!saved || active || busy) return;
-    const take: Take = { button: again, agentId: saved.agentId, phase: 'transcribing', holding: false, startedAt: 0 };
-    active = take;
-    void finish(take, saved.audio);
-  };
-  recipient.onchange = draft.oninput = update;
+
+  // Tiles
+  function buildTile(agent: Agent): Tile {
+    const el = node('article', undefined, 'avr-tile');
+    el.dataset.agent = agent.id;
+    const face = Object.assign(node('button', undefined, 'avr-face'), { type: 'button' });
+    const avatar = node('span', agent.identity?.emoji?.trim() || titleFor(agent).slice(0, 1).toUpperCase(), 'avr-avatar');
+    avatar.setAttribute('aria-hidden', 'true');
+    const name = node('span', titleFor(agent), 'avr-name');
+    const state = node('span', 'Ready', 'avr-state');
+    const caption = node('span', undefined, 'avr-caption');
+    face.append(avatar, name, state, caption);
+    face.setAttribute('aria-label', `${titleFor(agent)}. Tap to select, hold to talk.`);
+    face.onpointerdown = event => {
+      if (event.isPrimary === false || event.button > 0) return;
+      try { face.setPointerCapture?.(event.pointerId); } catch { /* already released */ }
+      if (supported) beginPress(agent.id, event.clientX, event.clientY, HOLD_DELAY_MS);
+    };
+    face.onpointermove = event => {
+      if (hold?.agentId === agent.id && hold.phase === 'waiting' && Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > SCROLL_PX) endHold();
+    };
+    face.onpointerup = () => { if (supported) releaseHold(agent.id); else toggle(agent.id); };
+    // A scroll, call, or system prompt took the finger: never send something cut off.
+    face.onpointercancel = () => { if (hold?.agentId === agent.id) endHold(hold.phase === 'waiting' ? undefined : 'Interrupted. Nothing was sent.'); };
+    face.onkeydown = event => {
+      if (event.key !== ' ') return;
+      event.preventDefault();
+      if (!event.repeat) beginPress(agent.id, 0, 0, 0);
+    };
+    face.onkeyup = event => { if (event.key === ' ') { event.preventDefault(); releaseHold(agent.id); } };
+    // Enter and assistive technology activate without a pointer.
+    face.onclick = event => { if (event.detail === 0 && !hold) toggle(agent.id); };
+    face.oncontextmenu = event => event.preventDefault();
+    const progress = node('progress');
+    progress.setAttribute('aria-label', `${titleFor(agent)} is working`);
+    const chat = button('Chat', 'chat', 'avr-open');
+    chat.setAttribute('aria-label', `Open chat with ${titleFor(agent)}`);
+    chat.onclick = () => void openChat(agent.id);
+    const retry = button('Retry', undefined, 'avr-retry');
+    retry.onclick = () => { const failed = workFor(agent.id).failed; if (failed) void sendTo(agent.id, failed.text, failed); };
+    el.append(face, progress, retry, chat);
+    return { el, face, state, caption, progress, chat, retry };
+  }
 
   function render() {
     if (!alive()) return;
-    const agents = host.agents.rows;
-    const signature = JSON.stringify(agents.map(agent => [agent.id, titleFor(agent)]));
-    if (signature !== agentSignature) {
-      agentSignature = signature;
-      if (active && active.button !== again) { active.button = nameMic; active.holding = false; }
-      const old = recipient.value || wanted;
-      roster.replaceChildren();
-      recipient.replaceChildren(Object.assign(node('option', 'Choose an agent'), { value: '' }));
-      cards.clear();
-      if (!agents.length) roster.append(node('p', 'No agents available. Check the connection and refresh.'));
-      rosterTitle.textContent = `Agents (${agents.length})`;
+    const agents = roomAgents();
+    const signature = JSON.stringify(agents.map(agent => [agent.id, titleFor(agent), agent.identity?.emoji]));
+    if (signature !== rosterSignature) {
+      rosterSignature = signature;
+      if (hold && hold.phase !== 'waiting') endHold('The room changed. Nothing was sent.');
+      else endHold();
+      for (const [id, tile] of tiles) { tile.el.remove(); tiles.delete(id); }
       for (const agent of agents) {
-        const card = node('article');
-        const title = titleFor(agent);
-        const select = button('Message', 'chat');
-        select.setAttribute('aria-label', `Message ${title}`);
-        select.onclick = () => { recipient.value = agent.id; update(); draft.focus(); };
-        const mic = button('Hold to talk', 'mic');
-        mic.setAttribute('aria-label', `Hold to talk to ${title}`);
-        mic.className = 'avr-mic';
-        bindMic(mic, agent.id);
-        const activity = node('output');
-        const progress = node('progress');
-        progress.setAttribute('aria-label', `${title} is working`);
-        const tools = node('div');
-        tools.className = 'avr-actions';
-        tools.append(select, mic);
-        const detail = node('details');
-        detail.open = expanded.has(agent.id);
-        detail.ontoggle = () => { if (detail.open) expanded.add(agent.id); else expanded.delete(agent.id); };
-        const summary = node('summary', 'Session details');
-        summary.setAttribute('aria-label', `Session details for ${title}`);
-        const shortcuts = node('div');
-        shortcuts.className = 'avr-actions';
-        const chat = button('Open chat', 'chat');
-        const full = button('Full session', 'arrow');
-        chat.onclick = () => void interact('chat', agent.id);
-        full.onclick = () => void interact('full', agent.id);
-        shortcuts.append(chat, full);
-        const agentId = node('small', agent.id);
-        agentId.className = 'avr-muted';
-        detail.append(summary, agentId, shortcuts);
-        const heading = node('div');
-        heading.className = 'avr-agent-heading';
-        heading.append(node('h3', title), activity);
-        card.append(heading, progress, tools, detail);
-        roster.append(card);
-        recipient.append(Object.assign(node('option', agents.filter(row => titleFor(row) === title).length > 1 ? `${title} (${agent.id})` : title), { value: agent.id }));
-        cards.set(agent.id, { mic, activity, progress, select, chat, full, card, detail });
+        const tile = buildTile(agent);
+        tiles.set(agent.id, tile);
+        stage.append(tile.el);
       }
-      recipient.value = agents.some(row => row.id === old) ? old : '';
-      if (agents.length) wanted = '';
+      stage.dataset.count = String(agents.length);
     }
     update();
   }
 
-  async function interact(action: 'send' | 'chat' | 'full', id = recipient.value) {
-    const submit = action === 'send';
-    const agent = host.agents.rows.find(row => row.id === id);
-    const message = draft.value.trim();
-    if (!alive() || !agent || busy || active || (submit && !message)) return;
-    busy = true;
-    say(submit ? `Sending to ${titleFor(agent)}…` : `Opening ${titleFor(agent)}…`);
-    update();
-    try {
-      let key = keys.get(agent.id);
-      if (!key) {
-        key = (await host.sessions.create({ agentId: agent.id, displayName: `Voice Room · ${titleFor(agent)}` })) ?? undefined;
-        if (!alive()) return;
-        if (!key) throw new Error('The Gateway did not create the session.');
-        keys.set(agent.id, key);
-        remember();
-      }
-      if (submit) {
-        if (retry?.sessionKey !== key || retry.message !== message) retry = { sessionKey: key, message, idempotencyKey: crypto.randomUUID() };
-        await host.request('chat.send', retry);
-        if (!alive()) return;
-        retry = undefined;
-        draft.value = '';
-        say(`Message accepted for ${titleFor(agent)}. Follow the reply in chat.`);
-      }
-      update();
-      // On a phone the chat dock covers the whole room, so only open it when asked.
-      if (submit && window.matchMedia?.('(max-width: 768px)').matches) {
-        say(`Sent to ${titleFor(agent)}. Tap Open chat to read the reply.`);
-        return;
-      }
-      try {
-        if (action !== 'full' && host.dock) host.dock.openSession({ sessionKey: key, agentId: agent.id, label: titleFor(agent), context: { page: PAGE } });
-        else host.sessions.open({ sessionKey: key });
-        if (!submit) say(`Opened ${titleFor(agent)}.`);
-      } catch {
-        say(submit ? `Sent to ${titleFor(agent)}, but the chat could not open here. Find it in your sessions.` : 'The chat could not open here. Find it in your sessions.');
-      }
-    } catch (error) {
-      if (/archived|not found|unknown session/i.test(String(error))) { keys.delete(agent.id); remember(); }
-      say(`Room action could not be confirmed: ${host.redact(error instanceof Error ? error.message : String(error))}`);
-    }
-    finally { busy = false; update(); }
+  /** Agents wait while the user is talking or still deciding about a message. */
+  function giveFloor() {
+    voice.setBlocked(Boolean(hold && hold.phase !== 'waiting') || segmenter.speaking || transcribing > 0 || pending.size > 0 || Boolean(chooser));
   }
-  form.onsubmit = (event) => { event.preventDefault(); void interact('send'); };
-  open.onclick = () => void interact('chat');
-  const sub = host.sessions.observe({ configuredAgentsOnly: true, limit: 100 }, ({ result, error }) => {
+
+  function update() {
+    if (!alive()) return;
+    giveFloor();
+    const known = host.agents.rows.length > 0;
+    empty.hidden = !known || roomAgents().length > 0;
+    title.textContent = members.length ? `Voice Room (${roomAgents().length})` : 'Voice Room';
+    for (const [id, tile] of tiles) {
+      const item = workFor(id);
+      const row = sessions.find(session => session.key === keys.get(id));
+      const held = hold?.agentId === id && hold.phase !== 'waiting';
+      const busy = item.phase === 'sending' || item.phase === 'working' || Boolean(row?.hasActiveRun);
+      const state = held ? 'held' : speakingId === id ? 'speaking' : waiting.includes(id) ? 'waiting' : item.phase !== 'idle' && item.phase !== 'replied' ? item.phase : busy ? 'working' : item.phase;
+      tile.el.dataset.state = state;
+      tile.el.dataset.selected = String(selected.has(id));
+      tile.face.setAttribute('aria-pressed', String(selected.has(id)));
+      tile.state.textContent = {
+        held: hold?.phase === 'starting' ? 'Starting…' : 'Listening · release to send',
+        speaking: 'Speaking', waiting: '✋ Waiting to speak', sending: 'Sending…', working: 'Working…',
+        replied: 'Replied', failed: 'Needs attention', idle: selected.has(id) ? 'Selected' : 'Ready',
+      }[state];
+      tile.caption.textContent = item.caption;
+      tile.progress.hidden = !(state === 'sending' || state === 'working');
+      tile.retry.hidden = !item.failed;
+    }
+    const on = call.phase === 'on';
+    join_.hidden = call.phase !== 'off';
+    join_.disabled = !supported;
+    mute.hidden = leave.hidden = call.phase === 'off';
+    mute.disabled = !on;
+    relabel(mute, call.muted ? 'Unmute' : 'Mute', call.muted ? 'micOff' : 'mic');
+    mute.setAttribute('aria-pressed', String(call.muted));
+    stopSpeech.hidden = !speakingId;
+    speaker.hidden = !voice.supported;
+    relabel(speaker, voiceOn ? 'Voice on' : 'Voice off', voiceOn ? 'speaker' : 'speakerOff');
+    speaker.setAttribute('aria-pressed', String(voiceOn));
+    root.dataset.call = call.muted ? 'muted' : call.phase;
+    root.dataset.busy = String(transcribing > 0);
+  }
+
+  // Edit room
+  function editRoom() {
+    if (root.querySelector('.avr-sheet')) return;
+    // Don't take instructions while the room is being edited.
+    const wasMuted = call.muted;
+    if (call.phase === 'on') { call.muted = true; segmenter.reset(); update(); }
+    const picked = new Set(members);
+    const sheet = node('div', undefined, 'avr-sheet');
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-modal', 'true');
+    sheet.setAttribute('aria-label', 'Edit room');
+    const panel = node('div', undefined, 'avr-panel');
+    const search = Object.assign(node('input'), { type: 'search', placeholder: 'Search agents' });
+    search.setAttribute('aria-label', 'Search agents');
+    const options = node('div', undefined, 'avr-options');
+    const count = node('strong');
+    const all = button('Select all');
+    const none = button('Clear');
+    const cancel = button('Cancel');
+    const done = button('Done', undefined, 'avr-primary');
+    const paint = () => {
+      count.textContent = `${picked.size} in the room`;
+      for (const box of options.querySelectorAll('input')) box.checked = picked.has(box.value);
+    };
+    for (const agent of host.agents.rows) {
+      const row = node('label', undefined, 'avr-option');
+      const box = Object.assign(node('input'), { type: 'checkbox', value: agent.id });
+      box.onchange = () => { if (box.checked) picked.add(agent.id); else picked.delete(agent.id); paint(); };
+      row.append(box, node('span', titleFor(agent)));
+      row.dataset.search = `${titleFor(agent)} ${agent.id}`.toLowerCase();
+      options.append(row);
+    }
+    const visible = () => [...options.querySelectorAll<HTMLLabelElement>('label')].filter(row => !row.hidden);
+    search.oninput = () => {
+      for (const row of options.querySelectorAll<HTMLLabelElement>('label')) row.hidden = !row.dataset.search!.includes(search.value.trim().toLowerCase());
+    };
+    // With a search typed, "Select all" means everything that matches.
+    all.onclick = () => { visible().forEach(row => picked.add(row.querySelector('input')!.value)); paint(); };
+    none.onclick = () => { picked.clear(); paint(); };
+    const close = () => { sheet.remove(); call.muted = wasMuted; call.heardAt = Date.now(); edit.focus(); update(); };
+    cancel.onclick = close;
+    sheet.onkeydown = event => { if (event.key === 'Escape') close(); };
+    done.onclick = () => {
+      members = [...members.filter(id => picked.has(id)), ...[...picked].filter(id => !members.includes(id))];
+      write(STORE.members, members);
+      for (const id of selected) if (!picked.has(id)) selected.delete(id);
+      chooser?.card.remove();
+      chooser = undefined;
+      for (const entry of pending) entry.cancel();
+      close();
+      render();
+      say(members.length ? `${roomAgents().length} in the room.` : 'The room is empty.');
+    };
+    const tools = node('div', undefined, 'avr-actions');
+    tools.append(all, none, count);
+    const actions = node('div', undefined, 'avr-actions avr-end');
+    actions.append(cancel, done);
+    panel.append(node('h2', 'Edit room'), search, tools, options, actions);
+    sheet.append(panel);
+    root.append(sheet);
+    paint();
+  }
+  edit.onclick = add.onclick = () => editRoom();
+  join_.onclick = () => void joinCall();
+  leave.onclick = () => leaveCall('You left the call.');
+  mute.onclick = () => { call.muted = !call.muted; call.heardAt = Date.now(); segmenter.reset(); say(call.muted ? 'Muted.' : 'Listening.'); update(); };
+  stopSpeech.onclick = () => voice.skip();
+  speaker.onclick = () => {
+    voiceOn = !voiceOn;
+    write(STORE.voice, voiceOn);
+    if (voiceOn) voice.unlock(); else voice.clear();
+    say(voiceOn ? 'Replies will be spoken, one at a time.' : 'Replies stay on screen.');
+    update();
+  };
+  type.onclick = () => { typing.hidden = !typing.hidden; if (!typing.hidden) input.focus(); };
+  typing.onsubmit = event => {
+    event.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    const agents = roomAgents();
+    if (!agents.length) { say('Add agents to your room first.'); return; }
+    input.value = '';
+    const named = route(text, agents);
+    const parts = named.filter(part => part.text);
+    if (named.length && !parts.length) {
+      selected.clear();
+      named.forEach(part => selected.add(part.agentId));
+      say(`Talking to ${list(named.map(part => nameOf(part.agentId)))}.`);
+      update();
+    } else if (parts.length) for (const part of parts) void sendTo(part.agentId, part.text);
+    else if (selected.size) for (const id of selected) void sendTo(id, text);
+    else choose(text);
+  };
+
+  // Forget sessions that were deleted or archived since the last visit.
+  for (const [id, key] of keys) {
+    void host.request<{ session?: { archived?: boolean } | null }>('sessions.describe', { key }).then(found => {
+      if (!alive() || keys.get(id) !== key || found?.session === undefined || (found.session && !found.session.archived)) return;
+      keys.delete(id);
+      remember();
+      update();
+    }, () => { /* check again next visit */ });
+  }
+
+  const subscription = host.sessions.observe({ configuredAgentsOnly: true, limit: 100 }, ({ result }) => {
     if (result) sessions = result.sessions;
-    statusUnavailable = Boolean(error);
     update();
   });
   const unsubscribe = host.subscribe(render);
-  refresh.onclick = async () => {
-    if (refreshing || busy || active) return;
-    refreshing = true;
-    update();
-    try { await Promise.all([host.agents.refresh(), sub.refresh()]); render(); say('Agents and session status refreshed.'); }
-    catch { say('Could not refresh the room. Check your connection and try again.'); }
-    finally { refreshing = false; update(); }
+  const onHide = () => {
+    if (!document.hidden) return;
+    if (hold) endHold('Interrupted. Nothing was sent.');
+    leaveCall('Left the call when you switched away.');
   };
-  // Leaving the page ends capture but keeps what was said.
-  const onHide = () => { if (document.hidden) active?.capture?.stop(); };
   document.addEventListener('visibilitychange', onHide);
+  say(supported ? 'Ready. Join the call, or hold a tile.' : 'This browser can’t record here. Use the HTTPS dashboard in Safari or Chrome, or type.');
   render();
-  void host.agents.refresh().then(render, () => say('Could not load agents. Try Refresh.'));
+  void host.agents.refresh().then(render, () => say('Couldn’t load agents. Check the Gateway connection.'));
+
   const dispose = () => {
     if (disposed) return;
+    voice.clear();
+    leaveCall();
+    endHold();
+    voice.clear();
     disposed = true;
-    endTake();
+    for (const entry of pending) entry.cancel();
+    for (const item of work.values()) item.stop?.();
     signal.removeEventListener('abort', dispose);
     document.removeEventListener('visibilitychange', onHide);
     unsubscribe();
-    sub.dispose();
+    subscription.dispose();
     frame.remove();
   };
   signal.addEventListener('abort', dispose, { once: true });
