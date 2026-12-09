@@ -6,12 +6,12 @@ import { button, node, relabel } from './dom.js';
 import { canRecord, describeMicError, encodeWav, startRecording, toBase64, toUploadable, type Capture } from './recorder.js';
 import { latestStamp, watchReply, type Reply } from './replies.js';
 import { CHUNK_CHARS, MAX_CHUNKS, MAX_TEXT, PAGE, route, titleFor, type Agent, type Part } from './routing.js';
-import { ROOM_NOTE, toSpoken } from './spoken.js';
+import { readable, ROOM_NOTE, toSpoken } from './spoken.js';
 import { createVoice } from './voice.js';
 import './control-ui.css';
 
-const client = { pluginId: PAGE, operations: { transcribe: { kind: 'action' } } } satisfies FeatureClientContract<typeof contract>;
-const STORE = { sessions: 'agent-voice-room:sessions', members: 'agent-voice-room:members', voice: 'agent-voice-room:voice' };
+const client = { pluginId: PAGE, operations: { transcribe: { kind: 'action' }, voices: { kind: 'query' } } } satisfies FeatureClientContract<typeof contract>;
+const STORE = { sessions: 'agent-voice-room:sessions', members: 'agent-voice-room:members', voice: 'agent-voice-room:voice', picks: 'agent-voice-room:voices' };
 const HOLD_DELAY_MS = 250;
 const MIN_HOLD_MS = 500;
 const SCROLL_PX = 10;
@@ -22,10 +22,10 @@ const TRANSCRIBE_TIMEOUT_MS = 90_000;
 const CANCEL_WORDS = /^\W*(undo|cancel( that)?|never ?mind|scratch that)\W*$/i;
 
 type Tile = {
-  el: HTMLElement; face: HTMLButtonElement; state: HTMLElement; caption: HTMLElement;
-  progress: HTMLProgressElement; chat: HTMLButtonElement; retry: HTMLButtonElement;
+  el: HTMLElement; face: HTMLButtonElement; state: HTMLElement; caption: HTMLElement; reply: HTMLElement;
+  progress: HTMLElement; chat: HTMLButtonElement; retry: HTMLButtonElement;
 };
-type Work = { phase: 'idle' | 'sending' | 'working' | 'replied' | 'failed'; caption: string; stop?: () => void; failed?: { text: string; message: string; idempotencyKey: string } };
+type Work = { phase: 'idle' | 'sending' | 'working' | 'replied' | 'failed'; caption: string; full?: string; stop?: () => void; failed?: { text: string; message: string; idempotencyKey: string } };
 type Hold = { agentId: string; phase: 'waiting' | 'starting' | 'recording'; timer: number; startedAt: number; x: number; y: number; frames?: Float32Array[]; capture?: Capture };
 
 const read = <T>(key: string, fallback: T): T => {
@@ -107,13 +107,31 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
 
   // Spoken replies
   let quietUntil = 0;
+  let studio: readonly { id: string }[] = [];
+  const loadVoices = () => feature.invoke('voices', {}).then(result => { studio = result.voices; }, () => { /* device voices */ });
+  /** Every agent keeps one voice, and agents in the room get different ones while there are enough. */
+  const voiceFor = (agentId: string) => {
+    const picks = read<Record<string, string>>(STORE.picks, {});
+    const ids = studio.map(item => item.id);
+    if (!ids.includes(picks[agentId] ?? '')) {
+      const taken = new Set(members.filter(id => id !== agentId).map(id => picks[id]));
+      picks[agentId] = ids.find(id => !taken.has(id)) ?? ids[Math.max(0, members.indexOf(agentId)) % ids.length]!;
+      write(STORE.picks, picks);
+    }
+    return picks[agentId]!;
+  };
+  const synthesize = (line: { agentId: string; text: string }) => (studio.length
+    ? host.request<{ audioBase64: string }>('talk.speak', { text: line.text, voiceId: voiceFor(line.agentId) })
+      .then(result => Uint8Array.from(atob(result.audioBase64), char => char.charCodeAt(0)).buffer)
+    : null);
   const voice = createVoice((speaking, queued) => {
     if (speakingId && !speaking) quietUntil = Date.now() + ECHO_TAIL_MS;
     speakingId = speaking;
     waiting = queued;
     update();
-  });
+  }, synthesize, () => say('The studio voice didn’t work, so this one used your device’s voice.'));
   if (!voice.supported) voiceOn = false;
+  void loadVoices();
 
   // Call microphone
   const segmenter = createSegmenter();
@@ -341,6 +359,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     const item = workFor(agentId);
     item.phase = 'sending';
     item.caption = `You: ${text}`;
+    item.full = undefined;
     item.failed = undefined;
     update();
     try {
@@ -377,6 +396,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     const spoken = toSpoken(reply.text);
     item.phase = 'replied';
     item.caption = spoken;
+    item.full = readable(reply.text) || spoken;
     if (voiceOn && members.includes(agentId)) voice.add({ agentId, seat: members.indexOf(agentId), text: `${nameOf(agentId)}. ${spoken}` });
     update();
   }
@@ -497,17 +517,22 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     const caption = node('span', undefined, 'avr-caption');
     face.append(avatar, name, state, caption);
     face.setAttribute('aria-label', `${titleFor(agent)}. Tap to select, hold to talk.`);
-    face.onpointerdown = event => {
-      if (event.isPrimary === false || event.button > 0) return;
-      try { face.setPointerCapture?.(event.pointerId); } catch { /* already released */ }
-      if (supported) beginPress(agent.id, event.clientX, event.clientY, HOLD_DELAY_MS);
-    };
-    face.onpointermove = event => {
-      if (hold?.agentId === agent.id && hold.phase === 'waiting' && Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > SCROLL_PX) endHold();
-    };
-    face.onpointerup = () => { if (supported) releaseHold(agent.id); else toggle(agent.id); };
-    // A scroll, call, or system prompt took the finger: never send something cut off.
-    face.onpointercancel = () => { if (hold?.agentId === agent.id) endHold(hold.phase === 'waiting' ? undefined : 'Interrupted. Nothing was sent.'); };
+    const reply = node('div', undefined, 'avr-reply');
+    for (const surface of [face, reply]) {
+      surface.onpointerdown = event => {
+        // Dragging the reply's scrollbar is not a press.
+        if (event.isPrimary === false || event.button > 0 || (surface === reply && reply.offsetWidth > reply.clientWidth && event.offsetX >= reply.clientWidth)) return;
+        try { surface.setPointerCapture?.(event.pointerId); } catch { /* already released */ }
+        if (supported) beginPress(agent.id, event.clientX, event.clientY, HOLD_DELAY_MS);
+      };
+      surface.onpointermove = event => {
+        if (hold?.agentId === agent.id && hold.phase === 'waiting' && Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > SCROLL_PX) endHold();
+      };
+      surface.onpointerup = () => { if (supported) releaseHold(agent.id); else toggle(agent.id); };
+      // A scroll, call, or system prompt took the finger: never send something cut off.
+      surface.onpointercancel = () => { if (hold?.agentId === agent.id) endHold(hold.phase === 'waiting' ? undefined : 'Interrupted. Nothing was sent.'); };
+      surface.oncontextmenu = event => { if (surface === face || hold) event.preventDefault(); };
+    }
     face.onkeydown = event => {
       if (event.key !== ' ') return;
       event.preventDefault();
@@ -516,16 +541,16 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     face.onkeyup = event => { if (event.key === ' ') { event.preventDefault(); releaseHold(agent.id); } };
     // Enter and assistive technology activate without a pointer.
     face.onclick = event => { if (event.detail === 0 && !hold) toggle(agent.id); };
-    face.oncontextmenu = event => event.preventDefault();
-    const progress = node('progress');
+    const progress = node('span', undefined, 'avr-sr');
+    progress.setAttribute('role', 'progressbar');
     progress.setAttribute('aria-label', `${titleFor(agent)} is working`);
     const chat = button('Chat', 'chat', 'avr-open');
     chat.setAttribute('aria-label', `Open chat with ${titleFor(agent)}`);
     chat.onclick = () => void openChat(agent.id);
     const retry = button('Retry', undefined, 'avr-retry');
     retry.onclick = () => { const failed = workFor(agent.id).failed; if (failed) void sendTo(agent.id, failed.text, failed); };
-    el.append(face, progress, retry, chat);
-    return { el, face, state, caption, progress, chat, retry };
+    el.append(face, reply, progress, retry, chat);
+    return { el, face, state, caption, reply, progress, chat, retry };
   }
 
   function render() {
@@ -572,7 +597,9 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
         speaking: 'Speaking', waiting: '✋ Waiting to speak', sending: 'Sending…', working: 'Working…',
         replied: 'Replied', failed: 'Needs attention', idle: selected.has(id) ? 'Selected' : 'Ready',
       }[state];
-      tile.caption.textContent = item.caption;
+      if (tile.caption.textContent !== item.caption) tile.caption.textContent = item.caption;
+      const shown = item.full ?? item.caption;
+      if (tile.reply.textContent !== shown) { tile.reply.textContent = shown; tile.reply.scrollTop = 0; }
       tile.progress.hidden = !(state === 'sending' || state === 'working');
       tile.retry.hidden = !item.failed;
     }
@@ -661,7 +688,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   speaker.onclick = () => {
     voiceOn = !voiceOn;
     write(STORE.voice, voiceOn);
-    if (voiceOn) voice.unlock(); else voice.clear();
+    if (voiceOn) { voice.unlock(); void loadVoices(); } else voice.clear();
     say(voiceOn ? 'Replies will be spoken, one at a time.' : 'Replies stay on screen.');
     update();
   };
@@ -715,7 +742,7 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     voice.clear();
     leaveCall();
     endHold();
-    voice.clear();
+    voice.close();
     disposed = true;
     for (const entry of pending) entry.cancel();
     for (const item of work.values()) item.stop?.();

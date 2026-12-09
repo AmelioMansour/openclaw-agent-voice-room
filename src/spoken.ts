@@ -1,3 +1,19 @@
+const MAX_SHOWN = 4000;
+
+/** The reply as plain readable text for a tile, keeping its lines and leaving out the spoken line. */
+export function readable(reply: string) {
+  const text = reply
+    .replace(/^[ \t>*_#-]*spoken[*_ \t]*:.*$/gim, '')
+    .replace(/```[^\n]*\n?/g, '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    .replace(/^([ \t]*)[-*+][ \t]+/gm, '$1• ')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return text.length > MAX_SHOWN ? `${text.slice(0, MAX_SHOWN)}…\n\nOpen the chat for the rest.` : text;
+}
+
 /** Turns chat markdown into something worth saying aloud, and keeps it short. */
 export const MAX_SPOKEN = 240;
 export const SHORT_ENOUGH = 160;

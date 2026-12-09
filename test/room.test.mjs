@@ -10,14 +10,14 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const flush = () => sleep(30);
 const until = async (check, ms = 8000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (check()) return; assert.fail(`timed out: ${check}`); };
 
-async function fixture(t, { members = ['ads', 'site', 'store'], heard = [], replies = {}, failSend = 0, stored, gone = [], deny = false, voices = true } = {}) {
+async function fixture(t, { members = ['ads', 'site', 'store'], heard = [], replies = {}, failSend = 0, stored, gone = [], deny = false, voices = true, studio = [], speakFails = false } = {}) {
   const dom = new JSDOM('<main></main>', { url: 'http://127.0.0.1/', pretendToBeVisual: true });
   const ctrl = new AbortController();
   const use = () => { globalThis.window = dom.window; globalThis.document = dom.window.document; };
   use();
   window.localStorage.setItem('agent-voice-room:members', JSON.stringify(members));
   if (stored) window.localStorage.setItem('agent-voice-room:sessions', JSON.stringify(stored));
-  const log = { sends: [], created: [], opened: [], uploads: [], spoken: [], tracks: [], recorders: [], processors: [] };
+  const log = { sends: [], created: [], opened: [], uploads: [], spoken: [], tracks: [], recorders: [], processors: [], synths: [], played: [] };
   const history = new Map();
   let stamp = 1;
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language: 'en-US', mediaDevices: { getUserMedia: async () => {
@@ -38,7 +38,9 @@ async function fixture(t, { members = ['ads', 'site', 'store'], heard = [], repl
     destination = {};
     async resume() {}
     async close() {}
-    async decodeAudioData() { throw new Error('jsdom'); }
+    // Only the studio voice's audio decodes here; recordings upload as recorded.
+    async decodeAudioData(bytes) { if (bytes.byteLength === 3) return { duration: 1 }; throw new Error('jsdom'); }
+    createBufferSource() { return { connect() {}, start() { log.played.push(this); }, stop() { this.stopped = true; } }; }
     createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
     createScriptProcessor() { const processor = { connect() {}, disconnect() {} }; log.processors.push(processor); return processor; }
   };
@@ -64,7 +66,13 @@ async function fixture(t, { members = ['ads', 'site', 'store'], heard = [], repl
         history.set(args.sessionKey, messages);
         return {};
       }
+      if (method === 'talk.speak') {
+        log.synths.push(args);
+        if (speakFails) throw new Error('quota');
+        return { audioBase64: 'AAAA' };
+      }
       const input = args.payload;
+      if (args.actionId === 'voices') return { ok: true, result: { provider: studio.length ? 'elevenlabs' : '', voices: studio.map(id => ({ id, name: id })) } };
       log.uploads.push(input);
       if (input.index + 1 < input.total) return { ok: true, result: { done: false, text: '' } };
       const next = heard.shift();
@@ -205,6 +213,12 @@ test('replies are shortened and spoken strictly one at a time, and the mic ignor
   f.button('Discard').click();
   await f.type('Ads, headlines. Site, checkout.');
   await until(() => f.log.spoken.length === 1 && document.querySelector('.avr-tile[data-state=waiting]'));
+  const full = f.tile('ads').querySelector('.avr-reply');
+  assert.match(full.textContent, /^A very long account.*headline work\.$/s);
+  assert.equal(f.tile('ads').querySelector('.avr-caption').textContent, 'Headlines are ready.');
+  const text = full.firstChild;
+  f.notify();
+  assert.equal(full.firstChild, text, 'unchanged replies are not rewritten, so scrolling holds');
   assert.match(f.log.spoken[0].text, /^Furniture (Ads\. Headlines are ready\.|Site\. Checkout is fixed\.)$/);
   assert.ok(f.log.sends.every(send => /^(headlines|checkout)\.\n\n\(Voice room: end your reply/.test(send.message)));
   const uploads = f.log.uploads.length;
@@ -221,6 +235,42 @@ test('replies are shortened and spoken strictly one at a time, and the mic ignor
   await f.type('Store, quietly');
   await until(() => f.log.sends.length === 3);
   assert.equal(f.log.sends[2].message, 'quietly', 'no note while voice is off');
+});
+
+test('holding on the reply area also talks to that agent', async t => {
+  const f = await fixture(t, { heard: ['from the reply area'] });
+  const reply = f.tile('site').querySelector('.avr-reply');
+  f.pointer(reply, 'pointerdown');
+  await sleep(900);
+  assert.equal(f.tile('site').dataset.state, 'held');
+  f.pointer(reply, 'pointerup');
+  await until(() => f.log.sends.length === 1);
+  assert.equal(f.log.sends[0].sessionKey, 'agent:site:room');
+});
+
+test('with a speech provider each agent speaks in its own voice, one at a time', async t => {
+  const f = await fixture(t, { studio: ['v1', 'v2', 'v3'], replies: { ads: 'Ads done.', site: 'Site done.' } });
+  await f.type('Ads and Site, report');
+  await until(() => f.log.played.length === 1 && f.log.synths.length === 1);
+  await sleep(300);
+  assert.equal(f.log.played.length, 1, 'the second waits');
+  f.log.played[0].onended();
+  await until(() => f.log.played.length === 2);
+  assert.equal(new Set(f.log.synths.map(item => item.voiceId)).size, 2);
+  assert.equal(f.log.spoken.length, 0, 'device voice not used');
+  f.button('Skip').click();
+  assert.equal(f.log.played[1].stopped, true);
+  const picks = JSON.parse(window.localStorage.getItem('agent-voice-room:voices'));
+  await f.type('Ads, again');
+  await until(() => f.log.synths.length === 3);
+  assert.equal(f.log.synths[2].voiceId, picks.ads, 'an agent keeps its voice');
+});
+
+test('if the speech provider fails, the device voice speaks instead', async t => {
+  const f = await fixture(t, { studio: ['v1'], speakFails: true, replies: { ads: 'Ads done.' } });
+  await f.type('Ads, report');
+  await until(() => f.log.spoken.length === 1);
+  assert.match(f.note(), /device’s voice/);
 });
 
 test('a failed send can be retried with the same key; a failed transcription too', async t => {

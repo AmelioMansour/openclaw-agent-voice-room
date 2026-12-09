@@ -23,8 +23,6 @@
 /* Gallery */
 .agent-voice-room .avr-stage { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; align-content: start; }
 .agent-voice-room .avr-stage[data-count='1'] { grid-template-columns: minmax(0, 1fr); }
-@container (min-width: 40rem) { .agent-voice-room .avr-stage { grid-template-columns: repeat(3, minmax(0, 1fr)); } .agent-voice-room .avr-stage[data-count='1'], .agent-voice-room .avr-stage[data-count='2'], .agent-voice-room .avr-stage[data-count='4'] { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@container (min-width: 62rem) { .agent-voice-room .avr-stage { grid-template-columns: repeat(4, minmax(0, 1fr)); } .agent-voice-room .avr-stage[data-count='3'] { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .agent-voice-room .avr-tile { position: relative; display: flex; flex-direction: column; min-inline-size: 0; border: 3px solid transparent; border-radius: 1rem; background: var(--card, #8881); box-shadow: inset 0 0 0 1px var(--avr-line); overflow: hidden; transition: border-color .12s, background .12s; }
 .agent-voice-room button.avr-face { flex: 1; flex-direction: column; justify-content: flex-start; gap: .2rem; inline-size: 100%; min-block-size: 7rem; padding: .6rem .5rem; border: 0; border-radius: 0; background: transparent; text-align: center; touch-action: pan-y; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .agent-voice-room .avr-avatar { display: grid; place-items: center; inline-size: 2.6rem; block-size: 2.6rem; border-radius: 50%; background: color-mix(in srgb, currentColor 10%, transparent); font-size: 1.35rem; font-weight: 600; }
@@ -44,7 +42,24 @@
 .agent-voice-room .avr-tile[data-state='failed'] .avr-state { color: var(--avr-live); opacity: 1; }
 @keyframes avr-pulse { 50% { transform: scale(1.12); } }
 @media (prefers-reduced-motion: reduce) { .agent-voice-room .avr-avatar { animation: none !important; } }
-.agent-voice-room progress { display: block; inline-size: calc(100% - 1rem); margin-inline: auto; block-size: .3rem; accent-color: var(--accent, #6c84dd); }
+.agent-voice-room .avr-sr { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+/* Working spinner: only transform animates, so it stays smooth while the page is busy. */
+.agent-voice-room .avr-avatar { position: relative; flex: 0 0 auto; }
+.agent-voice-room .avr-tile[data-state='sending'] .avr-avatar::after, .agent-voice-room .avr-tile[data-state='working'] .avr-avatar::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; border: 3px solid color-mix(in srgb, var(--accent, #6c84dd) 18%, transparent); border-block-start-color: var(--accent, #6c84dd); animation: avr-spin .9s linear infinite; will-change: transform; }
+@keyframes avr-spin { to { transform: rotate(360deg); } }
+@keyframes avr-fade { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .agent-voice-room .avr-tile .avr-avatar::after { animation: avr-fade 1.8s ease-in-out infinite !important; } }
+
+/* Phones keep compact tiles with the short line; wider screens get square tiles with the whole reply. */
+.agent-voice-room .avr-reply { display: none; }
+@container (min-width: 40rem) {
+  .agent-voice-room .avr-stage, .agent-voice-room .avr-stage[data-count='1'] { grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); }
+  .agent-voice-room .avr-tile { aspect-ratio: 1 / 1; min-block-size: 0; }
+  .agent-voice-room button.avr-face { flex: 0 0 auto; min-block-size: 0; padding-block: .75rem .4rem; }
+  .agent-voice-room .avr-face .avr-caption { display: none; }
+  .agent-voice-room .avr-reply { display: block; flex: 1 1 0; min-block-size: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 .35rem .35rem; padding: 0 .4rem; white-space: pre-wrap; font-size: .82rem; line-height: 1.4; cursor: pointer; scrollbar-width: thin; }
+  .agent-voice-room .avr-tile[data-state='held'] .avr-reply { user-select: none; -webkit-user-select: none; }
+}
 .agent-voice-room .avr-empty { display: grid; justify-items: center; gap: .6rem; padding: 2rem 1rem; text-align: center; border: 1px dashed var(--avr-line); border-radius: 1rem; }
 
 /* Pending sends, prompts */
@@ -61,6 +76,8 @@
 .agent-voice-room .avr-dock { position: sticky; inset-block-end: 0; z-index: 2; display: grid; gap: .4rem; margin-block-start: auto; padding-block: .45rem calc(.55rem + env(safe-area-inset-bottom, 0px)); background: var(--bg, var(--background, Canvas)); border-block-start: 1px solid var(--avr-line); }
 .agent-voice-room .avr-note { display: block; min-block-size: 1.25em; font-size: .8rem; text-align: center; }
 .agent-voice-room .avr-typing { display: flex; gap: .4rem; }
+.agent-voice-room .avr-typing button { flex: 0 0 auto; white-space: nowrap; }
+.agent-voice-room .avr-typing input { flex: 1 1 0; min-inline-size: 0; }
 .agent-voice-room .avr-controls { display: flex; flex-wrap: wrap; justify-content: center; gap: .4rem; }
 .agent-voice-room[data-call='on'] .avr-note::before { content: ''; display: inline-block; inline-size: .55rem; block-size: .55rem; margin-inline-end: .35rem; border-radius: 50%; background: var(--avr-live); }
 .agent-voice-room[data-call='muted'] button[aria-pressed='true'] { border-color: var(--avr-live); }

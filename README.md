@@ -22,7 +22,8 @@ Open **Agent Voice Room** from the sidebar or Pages menu of your Gateway's Contr
 - **Tap** tiles to select who receives speech without a name. If nobody is named or selected, the room asks who should get it, with **Select all**.
 - Messages send themselves after 3 seconds. **Undo**, **Send now**, or say "cancel that".
 - **Hold a tile** to talk to just that agent; it turns red, and releasing sends immediately. Works with or without joining the call.
-- **Voice on**: agents answer aloud one at a time, using your device's voices, and wait while you are talking or deciding. **Skip** stops the current speaker. The microphone ignores their speech, so you cannot interrupt by voice.
+- **Voice on**: agents answer aloud one at a time and wait while you are talking or deciding. If your Gateway has a Talk speech provider (`talk.provider`, for example ElevenLabs), each agent gets its own voice from it; otherwise your device's voices are used. Spoken lines are then sent to that provider, which may bill for them. **Skip** stops the current speaker. The microphone ignores their speech, so you cannot interrupt by voice.
+- On wider screens, tiles are square and show the whole reply, scrollable.
 - **Chat** opens the full conversation. **Type** sends text with the same name routing.
 
 ## What gets sent where

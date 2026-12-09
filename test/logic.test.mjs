@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createSegmenter } from '../dist/audio.js';
 import { findReply } from '../dist/replies.js';
 import { echoesHint, nameHint, route } from '../dist/routing.js';
-import { opening, speakable, toSpoken } from '../dist/spoken.js';
+import { opening, readable, speakable, toSpoken } from '../dist/spoken.js';
 import { createUploads } from '../dist/uploads.js';
 
 const team = [
@@ -66,6 +66,11 @@ test('the agent’s own spoken line wins; otherwise only the opening is read', (
   assert.equal(toSpoken('All good.'), 'All good.');
   assert.ok(toSpoken('Word after word keeps coming without any end in sight here. '.repeat(30)).length < 200);
   assert.equal(toSpoken('\`\`\`\ncode only\n\`\`\`'), 'Done. Details are in the chat.');
+});
+
+test('a tile shows the whole reply as readable text', () => {
+  assert.equal(readable('## Done\n\n- **Checkout** fixed, see [the PR](https://x.test)\n- Two left\n\nSpoken: checkout is fixed.'), 'Done\n\n• Checkout fixed, see the PR\n• Two left');
+  assert.ok(readable('x'.repeat(9000)).endsWith('Open the chat for the rest.'));
 });
 
 test('pauses cut speech into utterances; clicks and silence are ignored', () => {

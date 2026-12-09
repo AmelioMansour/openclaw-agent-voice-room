@@ -6,6 +6,15 @@ export const contract = defineFeatureContract({
   pluginId: PAGE,
   events: {},
   operations: {
+    voices: {
+      kind: 'query',
+      description: 'List the voices of the Gateway speech provider, so each agent can have its own.',
+      input: Type.Object({}, { additionalProperties: false }),
+      output: Type.Object({
+        provider: Type.String({ maxLength: 60 }),
+        voices: Type.Array(Type.Object({ id: Type.String({ maxLength: 120 }), name: Type.String({ maxLength: 120 }) }), { maxItems: 60 }),
+      }, { additionalProperties: false }),
+    },
     transcribe: {
       kind: 'action',
       description: 'Transcribe one recorded utterance. Audio arrives in ordered base64 chunks.',

@@ -36,6 +36,22 @@ export default defineFeaturePlugin({
         await rm(dir, { recursive: true, force: true });
       }
     });
-    return { transcribe: (input) => receive(input) };
+    return {
+      transcribe: (input) => receive(input),
+      voices: async () => {
+        const cfg = api.runtime.config.current({ clone: true });
+        const provider = cfg.talk?.provider?.trim() ?? '';
+        if (!provider) return { provider: '', voices: [] };
+        const options = (cfg.talk?.providers?.[provider] ?? {}) as { apiKey?: unknown; baseUrl?: unknown };
+        const text = (value: unknown) => (typeof value === 'string' ? value : undefined);
+        try {
+          const found = await api.runtime.tts.listVoices({ provider, cfg, apiKey: text(options.apiKey), baseUrl: text(options.baseUrl) });
+          return { provider, voices: found.slice(0, 60).map(voice => ({ id: voice.id.slice(0, 120), name: (voice.name ?? voice.id).slice(0, 120) })) };
+        } catch (error) {
+          api.logger.warn(`agent-voice-room: could not list ${provider} voices: ${String(error).slice(0, 300)}`);
+          return { provider, voices: [] };
+        }
+      },
+    };
   },
 });

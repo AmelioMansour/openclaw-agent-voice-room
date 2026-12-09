@@ -30,6 +30,17 @@ async function walk(label, options) {
     const mics = [];
     window.__tracks = [];
     window.__spoken = [];
+    window.__played = [];
+    // The stand-in speech provider returns a 1.2 s clip; record when each one plays.
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      if (this.buffer && Math.abs(this.buffer.duration - 1.2) < 0.05) {
+        const entry = { start: performance.now() };
+        window.__played.push(entry);
+        this.addEventListener('ended', () => { entry.end = performance.now(); });
+      }
+      return start.apply(this, args);
+    };
     navigator.mediaDevices.getUserMedia = async () => {
       const audio = new AudioContext();
       const output = audio.createMediaStreamDestination();
@@ -235,8 +246,26 @@ async function walk(label, options) {
     assert.ok(box.notes.length > noted, 'the agent was asked for a spoken line');
     assert.ok(await page.evaluate(() => window.__spoken.every(line => line.text.length < 300)));
     await until(async () => (await tile('ops').locator('.avr-caption').textContent()).includes('the report is ready'), 'caption');
+    if (label === 'desktop') {
+      const size = await tile('ops').boundingBox();
+      assert.ok(Math.abs(size.width - size.height) <= 2, `tile ${size.width}x${size.height}`);
+      const reply = tile('ops').locator('.avr-reply');
+      assert.match(await reply.textContent(), /Every line of this detailed report/);
+      assert.ok(await reply.evaluate(el => el.scrollHeight > el.clientHeight), 'long reply should scroll');
+      await reply.hover();
+      await page.mouse.wheel(0, 200);
+      await until(async () => await reply.evaluate(el => el.scrollTop > 0), 'reply scrolled', 5000);
+      await shot('08-reply');
+    }
+    await room.getByRole('textbox', { name: 'Type to the room' }).fill('Research, another status please');
+    await room.locator('.avr-typing').getByRole('button', { name: 'Send' }).click();
+    await until(async () => await tile('research').getAttribute('data-state') === 'working', 'working', 15_000);
+    const spin = await tile('research').locator('.avr-avatar').evaluate(el => getComputedStyle(el, '::after').animationName);
+    assert.equal(spin, 'avr-spin');
+    await shot('08-working');
     await tile('ops').getByRole('button', { name: 'Open chat with Operations' }).click();
-    await page.getByText('Every line of this detailed report', { exact: false }).first().waitFor();
+    // Only the chat shows the raw "Spoken:" line; tiles hold a hidden or trimmed copy of the reply.
+    await page.getByText('Spoken: the report is ready for you', { exact: false }).first().waitFor();
     await shot('08-chat');
   });
   await step('turning voice off keeps replies silent', async () => {
@@ -253,6 +282,23 @@ async function walk(label, options) {
     const sent = turns(before).find(prompt => prompt.includes('quiet reply please'));
     assert.doesNotMatch(sent.slice(sent.lastIndexOf('quiet reply please'), sent.lastIndexOf('quiet reply please') + 60), /Voice room/);
     await control('Voice off').click();
+  });
+  await step('with a speech provider, each agent gets its own voice through the Gateway', async () => {
+    box.studio(true);
+    try {
+      await openRoom();
+      const before = box.speech.length;
+      await control('Type').click();
+      await room.getByRole('textbox', { name: 'Type to the room' }).fill('Operations and Research, check in');
+      await room.locator('.avr-typing').getByRole('button', { name: 'Send' }).click();
+      await until(async () => await page.evaluate(() => window.__played.filter(item => item.end).length >= 2), 'two voices played', 60_000);
+      const spoken = box.speech.slice(before);
+      assert.equal(new Set(spoken.map(item => item.voiceId)).size, 2, JSON.stringify(spoken));
+      assert.ok(spoken.every(item => item.voiceId.startsWith('standinVoice')));
+      const played = await page.evaluate(() => window.__played);
+      assert.ok(played[1].start >= played[0].end - 50, 'voices overlapped');
+      assert.equal(await page.evaluate(() => window.__spoken.length), 0);
+    } finally { box.studio(false); }
   });
   await step('a transcription failure offers Retry and recovers', async () => {
     await openRoom();
@@ -305,7 +351,8 @@ async function walk(label, options) {
     assert.equal(await room.locator('.avr-tile').count(), 3);
     const key = await page.evaluate(() => JSON.parse(localStorage.getItem('agent-voice-room:sessions')).deskbuddy);
     assert.ok(key);
-    await box.run(['gateway', 'call', 'sessions.delete', '--url', box.url.replace('http', 'ws'), '--token', box.token, '--params', JSON.stringify({ key })]);
+    await box.run(['gateway', 'call', 'sessions.delete', '--url', box.url.replace('http', 'ws'), '--token', box.token, '--timeout', '60000', '--params', JSON.stringify({ key })])
+      .catch(error => { throw new Error(`delete failed: ${String(error.stdout || error.stderr).replace(/\s+/g, ' ').slice(-300)}`); });
     await openRoom();
     await until(async () => !(await page.evaluate(() => JSON.parse(localStorage.getItem('agent-voice-room:sessions')).deskbuddy)), 'forgotten');
   });

@@ -28,10 +28,34 @@ console.log(text);
 
   const prompts = [];
   const notes = [];
+  const speech = [];
+  let voicesOn = false;
+  // A short tone as a WAV file.
+  const tone = (() => {
+    const rate = 22050;
+    const samples = Math.round(rate * 1.2);
+    const wav = Buffer.alloc(44 + samples * 2);
+    wav.write('RIFF', 0); wav.writeUInt32LE(36 + samples * 2, 4); wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(rate, 24); wav.writeUInt32LE(rate * 2, 28);
+    wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(samples * 2, 40);
+    for (let i = 0; i < samples; i++) wav.writeInt16LE(Math.round(Math.sin(i / 12) * 6000), 44 + i * 2);
+    return wav;
+  })();
   const model = createServer((request, response) => {
     let body = '';
     request.on('data', part => { body += part; });
     request.on('end', () => {
+      if (request.url.startsWith('/v1/voices')) {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ voices: voicesOn ? ['A', 'B', 'C'].map(letter => ({ voice_id: `standinVoice${letter.repeat(8)}`, name: `Voice ${letter}` })) : [] }));
+        return;
+      }
+      if (request.url.startsWith('/v1/text-to-speech/')) {
+        speech.push({ voiceId: request.url.split('/')[3].split('?')[0], text: JSON.parse(body).text });
+        response.writeHead(200, { 'content-type': 'audio/wav' });
+        response.end(tone);
+        return;
+      }
       const input = JSON.parse(body || '{}');
       // OpenClaw can append runtime-context turns, so keep every user turn of the request.
       prompts.push(JSON.stringify((input.messages ?? []).filter(message => message.role === 'user').map(message => message.content)));
@@ -62,6 +86,7 @@ console.log(text);
       entries: { ops: { name: 'Operations' }, research: { name: 'Research' }, deskbuddy: { name: 'DeskBuddy' } },
     },
     models: { providers: { stub: { baseUrl: `http://127.0.0.1:${port + 1}/v1`, apiKey: 'stand-in', api: 'openai-completions', models: [{ id: 'echo', name: 'Echo', contextWindow: 128000, maxTokens: 4096 }] } } },
+    talk: { provider: 'elevenlabs', providers: { elevenlabs: { apiKey: 'stand-in', baseUrl: `http://127.0.0.1:${port + 1}` } } },
     tools: { media: { models: [{ type: 'cli', command: process.execPath, args: [stt, '{{MediaPath}}'], capabilities: ['audio'] }] } },
   };
   const configPath = join(root, 'openclaw.json');
@@ -94,5 +119,5 @@ console.log(text);
     if (gateway.exitCode !== null || attempt > 120) { await stop(); throw new Error(`Sandbox Gateway did not start:\n${log.slice(-4000)}`); }
     await new Promise(resolve => setTimeout(resolve, 1000));
   }
-  return { url, token, root, prompts, notes, run, stop, hear: text => writeFile(heard, text), log: () => log };
+  return { url, token, root, prompts, notes, speech, studio: on => { voicesOn = on; }, run, stop, hear: text => writeFile(heard, text), log: () => log };
 }

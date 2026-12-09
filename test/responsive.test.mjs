@@ -44,7 +44,7 @@ for (const [engine, type] of Object.entries({ chromium, webkit })) {
       await control.scrollIntoViewIfNeeded();
       assert.equal(await control.evaluate(el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }), true, name);
     }
-    for (const [width, height, columns] of [[320, 700, 2], [390, 800, 2], [768, 900, 3], [1280, 850, 4]]) {
+    for (const [width, height, columns] of [[320, 700, 2], [390, 800, 2], [768, 900, 2], [1280, 850, 4]]) {
       await page.setViewportSize({ width, height });
       const layout = await page.evaluate(() => {
         const room = document.querySelector('.agent-voice-room');
@@ -55,6 +55,9 @@ for (const [engine, type] of Object.entries({ chromium, webkit })) {
       assert.equal(layout.columns, columns, `${width}`);
       assert.ok(Math.abs(layout.dockBottom - height) <= 2, `${width}: controls stay at the bottom (${layout.dockBottom}/${height})`);
       assert.deepEqual(layout.small, []);
+      const tile = await page.locator('.avr-tile').first().boundingBox();
+      if (width >= 768) assert.ok(Math.abs(tile.width - tile.height) <= 2, `${width}: tile ${tile.width}x${tile.height}`);
+      else assert.equal(await page.locator('.avr-reply').first().isVisible(), false);
     }
     await page.setViewportSize({ width: 390, height: 700 });
     await page.getByRole('button', { name: 'Edit room' }).tap();
