@@ -6,7 +6,7 @@ import { chromium, webkit } from 'playwright';
 const read = path => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
 const { controlUi } = JSON.parse(await read('openclaw.plugin.json'));
 const [js, css] = await Promise.all([read(controlUi.entry), read(controlUi.styles[0])]);
-const names = ['Furniture Store', 'Furniture Site', 'Furniture Ads', 'Furniture Quo', 'Furniture Social Media', 'LongAgentName'.repeat(8)];
+const names = ['Furniture Store', 'Furniture Site', 'Furniture Ads', 'Furniture Quo', 'Furniture Social Media', 'LongAgentName'.repeat(8), ...Array.from({ length: 25 }, (_, i) => `Extra agent ${i + 1}`)];
 const fixture = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;font:16px system-ui}main{height:100vh;overflow:auto}</style><link rel="stylesheet" href="/room.css"><main><div id="mount" style="height:100%"></div></main>
 <script type="module">
 import plugin from '/room.js';
@@ -59,12 +59,34 @@ for (const [engine, type] of Object.entries({ chromium, webkit })) {
       if (width >= 768) assert.ok(Math.abs(tile.width - tile.height) <= 2, `${width}: tile ${tile.width}x${tile.height}`);
       else assert.equal(await page.locator('.avr-reply').first().isVisible(), false);
     }
-    await page.setViewportSize({ width: 390, height: 700 });
-    await page.getByRole('button', { name: 'Edit room' }).tap();
-    const panel = await page.locator('.avr-panel').boundingBox();
-    assert.ok(panel.x >= 0 && panel.x + panel.width <= 390 && panel.y >= 0 && panel.y + panel.height <= 700, JSON.stringify(panel));
-    await page.getByRole('button', { name: 'Done' }).tap();
-    assert.equal(await page.locator('.avr-sheet').count(), 0);
+    await page.locator('.avr-chooser').getByRole('button', { name: 'Discard' }).tap();
+    // Like the Control UI, the plugin is mounted below a header in a clipped pane
+    // that establishes a containing block for ordinary fixed descendants.
+    await page.locator('main').evaluate(el => {
+      el.style.cssText = 'position:absolute;top:72px;bottom:20px;left:0;right:0;overflow:hidden;transform:translateZ(0)';
+    });
+    const edit = page.getByRole('button', { name: 'Edit room' });
+    for (const [width, height, dismissal] of [[1200, 674, 'Escape'], [390, 700, 'Cancel'], [667, 340, 'Done']]) {
+      await page.setViewportSize({ width, height });
+      await edit.tap();
+      assert.equal(await page.locator('.avr-sheet').evaluate(el => el.matches(':modal')), true);
+      const panel = await page.locator('.avr-panel').boundingBox();
+      assert.ok(panel.x >= 0 && panel.x + panel.width <= width && panel.y >= 0 && panel.y + panel.height <= height, JSON.stringify(panel));
+      for (const name of ['Cancel', 'Done']) {
+        const control = page.getByRole('button', { name, exact: true });
+        assert.equal(await control.evaluate(el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }), true, `${width}x${height}: ${name} is directly tappable`);
+      }
+      const options = page.locator('.avr-options');
+      assert.ok(await options.evaluate(el => el.scrollHeight > el.clientHeight));
+      await options.evaluate(el => { el.scrollTop = el.scrollHeight; });
+      const last = page.getByRole('checkbox', { name: 'Extra agent 25', exact: true });
+      await last.uncheck();
+      if (dismissal === 'Escape') await page.keyboard.press('Escape');
+      else await page.getByRole('button', { name: dismissal, exact: true }).tap();
+      await page.locator('.avr-sheet').waitFor({ state: 'detached' });
+      assert.equal(await edit.evaluate(el => document.activeElement === el), true);
+      assert.equal(await page.locator('.avr-tile').count(), dismissal === 'Done' ? names.length - 1 : names.length);
+    }
     assert.deepEqual(errors, []);
   });
 }

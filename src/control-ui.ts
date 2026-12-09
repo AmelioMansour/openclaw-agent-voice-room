@@ -619,14 +619,13 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
   }
 
   // Edit room
-  function editRoom() {
+  function editRoom(opener: HTMLButtonElement) {
     if (root.querySelector('.avr-sheet')) return;
     // Don't take instructions while the room is being edited.
     const wasMuted = call.muted;
     if (call.phase === 'on') { call.muted = true; segmenter.reset(); update(); }
     const picked = new Set(members);
-    const sheet = node('div', undefined, 'avr-sheet');
-    sheet.setAttribute('role', 'dialog');
+    const sheet = node('dialog', undefined, 'avr-sheet');
     sheet.setAttribute('aria-modal', 'true');
     sheet.setAttribute('aria-label', 'Edit room');
     const panel = node('div', undefined, 'avr-panel');
@@ -657,9 +656,19 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     // With a search typed, "Select all" means everything that matches.
     all.onclick = () => { visible().forEach(row => picked.add(row.querySelector('input')!.value)); paint(); };
     none.onclick = () => { picked.clear(); paint(); };
-    const close = () => { sheet.remove(); call.muted = wasMuted; call.heardAt = Date.now(); edit.focus(); update(); };
+    const close = () => {
+      if (!sheet.isConnected) return;
+      sheet.close?.();
+      sheet.remove();
+      call.muted = wasMuted;
+      call.heardAt = Date.now();
+      opener.focus({ preventScroll: true });
+      update();
+    };
     cancel.onclick = close;
-    sheet.onkeydown = event => { if (event.key === 'Escape') close(); };
+    sheet.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    sheet.addEventListener('close', close);
+    sheet.onclick = event => { if (event.target === sheet) close(); };
     done.onclick = () => {
       members = [...members.filter(id => picked.has(id)), ...[...picked].filter(id => !members.includes(id))];
       write(STORE.members, members);
@@ -675,12 +684,19 @@ function mountRoom(container: HTMLElement, host: ControlUiHost, signal: AbortSig
     tools.append(all, none, count);
     const actions = node('div', undefined, 'avr-actions avr-end');
     actions.append(cancel, done);
-    panel.append(node('h2', 'Edit room'), search, tools, options, actions);
+    const title = node('h2', 'Edit room');
+    title.tabIndex = -1;
+    title.setAttribute('autofocus', '');
+    panel.append(title, search, tools, options, actions);
     sheet.append(panel);
     root.append(sheet);
     paint();
+    if (typeof sheet.showModal === 'function') sheet.showModal();
+    else sheet.setAttribute('open', '');
+    title.focus({ preventScroll: true });
   }
-  edit.onclick = add.onclick = () => editRoom();
+  edit.onclick = () => editRoom(edit);
+  add.onclick = () => editRoom(add);
   join_.onclick = () => void joinCall();
   leave.onclick = () => leaveCall('You left the call.');
   mute.onclick = () => { call.muted = !call.muted; call.heardAt = Date.now(); segmenter.reset(); say(call.muted ? 'Muted.' : 'Listening.'); update(); };

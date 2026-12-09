@@ -2,7 +2,7 @@
   "id": "agent-voice-room",
   "name": "Agent Voice Room",
   "description": "Talk to a room of your OpenClaw agents from the Control UI.",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "activation": {
     "onStartup": true
   },
@@ -12,9 +12,9 @@
     "properties": {}
   },
   "controlUi": {
-    "entry": "dist/control-ui/fe309178d2f9ede4fdf59bb96bb76926b18f0afd42e466221b273e931f6b3e2e/index.js",
+    "entry": "dist/control-ui/4cc88768478f098c029a3d63cd8959656159b82a1a6f24ffef63c97983f23f2a/index.js",
     "styles": [
-      "dist/control-ui/fe309178d2f9ede4fdf59bb96bb76926b18f0afd42e466221b273e931f6b3e2e/index.css"
+      "dist/control-ui/4cc88768478f098c029a3d63cd8959656159b82a1a6f24ffef63c97983f23f2a/index.css"
     ]
   },
   "contracts": {

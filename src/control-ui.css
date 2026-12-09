@@ -83,9 +83,13 @@
 .agent-voice-room[data-call='muted'] button[aria-pressed='true'] { border-color: var(--avr-live); }
 
 /* Edit room */
-.agent-voice-room .avr-sheet { position: fixed; inset: 0; z-index: 50; display: grid; place-items: end center; padding: .5rem; background: #0007; }
-.agent-voice-room .avr-panel { display: flex; flex-direction: column; gap: .55rem; inline-size: min(32rem, 100%); max-block-size: min(85dvh, 100%); padding: .85rem; border: 1px solid var(--avr-line); border-radius: 1rem; background: var(--bg, var(--background, Canvas)); }
-.agent-voice-room .avr-options { overflow-y: auto; min-block-size: 6rem; flex: 1; display: grid; align-content: start; }
+/* The modal top layer keeps the editor outside the host's clipped/positioned panes. */
+.agent-voice-room .avr-sheet[open] { position: fixed; inset: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: end center; inline-size: 100%; block-size: 100%; max-inline-size: none; max-block-size: none; margin: 0; padding: max(.5rem, env(safe-area-inset-top)) max(.5rem, env(safe-area-inset-right)) max(.5rem, env(safe-area-inset-bottom)) max(.5rem, env(safe-area-inset-left)); border: 0; overflow: hidden; background: transparent; color: inherit; }
+.agent-voice-room .avr-sheet::backdrop { background: #0007; }
+.agent-voice-room .avr-panel { display: flex; flex-direction: column; gap: .55rem; inline-size: min(32rem, 100%); max-block-size: min(85dvh, 100%); min-block-size: 0; overflow: auto; padding: .85rem; border: 1px solid var(--avr-line); border-radius: 1rem; background: var(--bg, var(--background, Canvas)); }
+.agent-voice-room .avr-panel > :not(.avr-options) { flex: none; }
+.agent-voice-room .avr-options { overflow-y: auto; overscroll-behavior-y: contain; min-block-size: 44px; flex: 0 1 auto; display: grid; align-content: start; }
 .agent-voice-room .avr-option { display: flex; align-items: center; gap: .6rem; min-block-size: 44px; padding-inline: .3rem; border-block-end: 1px solid var(--avr-line); }
 .agent-voice-room .avr-option input { inline-size: 1.2rem; block-size: 1.2rem; flex: 0 0 auto; }
-@container (min-width: 40rem) { .agent-voice-room .avr-sheet { place-items: center; } }
+@media (min-width: 40rem) { .agent-voice-room .avr-sheet[open] { place-items: center; } }
+@media (max-height: 27rem) { .agent-voice-room .avr-panel { max-block-size: 100%; gap: .3rem; padding: .5rem; } }
